@@ -40,6 +40,7 @@ type ExecOpInput struct {
 
 	execution    *sessionExecution
 	promptPrefix string
+	repairKind   string
 }
 
 // ExecOpOutput exposes native Codex data alongside host-managed session metadata.
@@ -207,6 +208,8 @@ func runCodexActivityPrepared(
 		MaxRepairAttempts:   input.Output.MaxRepairAttempts,
 		CodexHome:           input.execution.home,
 		SessionID:           input.execution.id,
+		metricsRuntime:      input.execution.runtimeVersion,
+		repairKind:          input.repairKind,
 		Model:               strings.TrimSpace(input.Model),
 		ReasoningEffort:     input.ReasoningEffort,
 		API:                 input.API,

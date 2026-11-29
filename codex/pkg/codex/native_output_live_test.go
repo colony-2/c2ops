@@ -34,13 +34,15 @@ func TestNativeRunOutputAndResumeSchema(t *testing.T) {
 		Env:          first.ExtraEnv, WorkdirPath: first.WorkDirRoot, WorktreePath: first.WorktreeRoot,
 		ArtifactInboxPath: first.ArtifactInbox, ArtifactOutboxPath: first.ArtifactOutbox,
 	}
-	output, err := Run(ctx, runInput)
+	freshCtx, freshReport := WithTaskMetrics(ctx, "codex")
+	output, err := Run(freshCtx, runInput)
 	require.NoError(t, err)
 	require.JSONEq(t, `"Remembered native-output-memory"`, string(output.Response))
 	require.Equal(t, "completed", output.Status)
 	require.NotEmpty(t, output.Events)
 	require.NotEmpty(t, output.Items)
 	require.NotEmpty(t, output.Usage)
+	assertMeteredTokenValues(t, freshReport(), map[string]int64{"input": 2, "cached_input": 1, "output": 2, "reasoning_output": 1})
 	require.NotEmpty(t, output.TerminalEvent)
 	require.Equal(t, 0, *output.ExitCode)
 	require.Nil(t, output.Workflow)
@@ -66,7 +68,8 @@ func TestNativeRunOutputAndResumeSchema(t *testing.T) {
 		Env:          second.ExtraEnv, WorkdirPath: second.WorkDirRoot, WorktreePath: second.WorktreeRoot,
 		ArtifactInboxPath: second.ArtifactInbox, ArtifactOutboxPath: second.ArtifactOutbox,
 	}
-	repaired, err := Run(ctx, runInput)
+	repairCtx, repairReport := WithTaskMetrics(ctx, "codex")
+	repaired, err := Run(repairCtx, runInput)
 	require.NoError(t, err)
 	require.Equal(t, output.SessionID, repaired.SessionID)
 	require.NotNil(t, repaired.Session)
@@ -74,14 +77,19 @@ func TestNativeRunOutputAndResumeSchema(t *testing.T) {
 	require.JSONEq(t, `{"answer":42}`, string(repaired.Response))
 	require.Equal(t, 1, repaired.OutputRepairAttempts)
 	require.Equal(t, "native", repaired.SchemaMode)
+	assertMeteredTokenValues(t, repairReport(), map[string]int64{"input": 4, "cached_input": 3, "output": 6, "reasoning_output": 3})
 	requireArtifactOnlyTrace(t, second.ArtifactOutbox, repaired.NativeOutput, repaired)
-	terminalCount := 0
+	var terminalInputs []int64
 	for _, event := range repaired.Events {
 		if strings.Contains(string(event), `"type":"turn.completed"`) {
-			terminalCount++
+			var terminal codexEvent
+			require.NoError(t, json.Unmarshal(event, &terminal))
+			counts, usable := parseTokenCounts(terminal.Usage)
+			require.True(t, usable)
+			terminalInputs = append(terminalInputs, *counts[0])
 		}
 	}
-	require.Equal(t, 2, terminalCount)
+	require.Equal(t, []int64{5, 9}, terminalInputs)
 	api.mu.Lock()
 	defer api.mu.Unlock()
 	require.Len(t, api.requests, 3)
@@ -100,6 +108,37 @@ func TestNativeRunOutputAndResumeSchema(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, string(history), "native-output-memory")
 	}
+}
+
+func TestFreshNativeSchemaRepairMetersBothLaunches(t *testing.T) {
+	requireCodexCLI(t)
+	t.Setenv("C2J_OBJECT_OUTBOX", t.TempDir())
+	api := newMockCodexAPI(t, []mockCodexTurn{{Summary: `{"answer":"invalid"}`}, {Summary: `{"answer":42}`}})
+	defer api.Close()
+	opts := liveExecuteOptions(t, api)
+	t.Setenv("CODEX_HOME", opts.HostCodexHome)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx, report := WithTaskMetrics(ctx, "codex")
+	output, err := Run(ctx, ExecOpInput{
+		Prompt: "Return the answer 42.", Output: ResponseOutputSpec{Schema: json.RawMessage(answerSchema)},
+		Env: opts.ExtraEnv, WorkdirPath: opts.WorkDirRoot, WorktreePath: opts.WorktreeRoot,
+		ArtifactInboxPath: opts.ArtifactInbox, ArtifactOutboxPath: opts.ArtifactOutbox,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, output.OutputRepairAttempts)
+	assertMeteredTokenValues(t, report(), map[string]int64{"input": 5, "cached_input": 3, "output": 6, "reasoning_output": 3})
+	repairAndValidation := map[string]int64{}
+	for _, mutation := range report().Mutations {
+		switch mutation.Name {
+		case "codex_repair_attempts_total":
+			repairAndValidation[mutation.Labels["repair_kind"]] = mutation.Value
+		case "codex_validations_total":
+			repairAndValidation[mutation.Labels["check"]+":"+mutation.Labels["result"]] = mutation.Value
+		}
+	}
+	require.Equal(t, map[string]int64{"schema": 1, "schema_response:passed": 1, "schema_response:failed": 1}, repairAndValidation)
+	requireArtifactOnlyTrace(t, opts.ArtifactOutbox, output.NativeOutput, output)
 }
 
 func requireArtifactOnlyTrace(t *testing.T, outbox string, native NativeOutput, output any) {
@@ -130,6 +169,7 @@ func TestNativeSchemaRejectionFallsBackToPromptAndLocalValidation(t *testing.T) 
 	opts.StructuredSchema = []byte(answerSchema)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	ctx, report := WithTaskMetrics(ctx, "codex")
 	result, out, errout, dir, err := Execute(ctx, opts)
 	defer cleanupArtifacts(out, errout, dir)
 	require.NoError(t, err)
@@ -138,6 +178,10 @@ func TestNativeSchemaRejectionFallsBackToPromptAndLocalValidation(t *testing.T) 
 	require.JSONEq(t, `{"answer":42}`, string(result.Response))
 	require.Equal(t, "prompt", result.SchemaMode)
 	require.Equal(t, 1, result.OutputRepairAttempts)
+	require.ElementsMatch(t, []metricMutation{
+		{Name: "codex_repair_attempts_total", Kind: "counter", NumberType: "int64", Op: "add", Value: 1, Labels: map[string]string{"op": "codex", "repair_kind": "schema"}},
+		{Name: "codex_validations_total", Kind: "counter", NumberType: "int64", Op: "add", Value: 1, Labels: map[string]string{"op": "codex", "check": "schema_response", "result": "passed"}},
+	}, report().Mutations)
 	logs, err := os.ReadFile(out)
 	require.NoError(t, err)
 	require.Contains(t, string(logs), "invalid_json_schema")

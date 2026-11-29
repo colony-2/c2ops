@@ -1,0 +1,6 @@
+tests:
+  - name: retains_exact_metrics_on_success_and_caught_failure
+    inputs: {}
+    want:
+      status: completed
+    wantErr: false

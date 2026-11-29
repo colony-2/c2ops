@@ -148,6 +148,14 @@ func TestLifecycle(t *testing.T) {
 			if !reflect.DeepEqual(stages, tc.stages) {
 				t.Fatal(stages)
 			}
+			wantMetrics := []string{"plan:no_changes"}
+			if tc.code == 2 {
+				wantMetrics[0] = "plan:changed"
+			}
+			if tc.outcome == "applied" {
+				wantMetrics = append(wantMetrics, "apply:applied")
+			}
+			assertStageMetrics(t, env.Metrics, tc.mode, wantMetrics...)
 			if tc.code == 2 && tc.mode == "up" {
 				planArgs := calls[3].Args
 				applyArgs := calls[4].Args
@@ -182,6 +190,14 @@ func TestStageFailuresAndRecovery(t *testing.T) {
 			}
 			if calls[len(calls)-1].Args[0] != stage {
 				t.Fatal("continued after failure")
+			}
+			switch stage {
+			case "plan":
+				assertStageMetrics(t, env.Metrics, i.Mode, "plan:failed")
+			case "apply":
+				assertStageMetrics(t, env.Metrics, i.Mode, "plan:changed", "apply:failed", "recovery:sealed")
+			default:
+				assertStageMetrics(t, env.Metrics, i.Mode)
 			}
 			if stage != "apply" {
 				if len(env.Objects) != 0 {
@@ -337,6 +353,33 @@ func TestExpiryBeforeApply(t *testing.T) {
 	env, e := execute(context.Background(), i, d)
 	if e != nil || env.Output.OK || env.Output.Stage != "credentials" || calls[len(calls)-1].Args[0] != "plan" {
 		t.Fatalf("%+v %v", env.Output, e)
+	}
+	assertStageMetrics(t, env.Metrics, i.Mode, "plan:changed")
+}
+
+func assertStageMetrics(t *testing.T, report *metricReport, mode string, want ...string) {
+	t.Helper()
+	if len(want) == 0 {
+		if report != nil {
+			t.Fatalf("unexpected metrics: %+v", report)
+		}
+		return
+	}
+	if report == nil || report.Version != 1 || len(report.Mutations) != len(want) {
+		t.Fatalf("metrics: %+v, want %v", report, want)
+	}
+	for index, expected := range want {
+		metric := report.Mutations[index]
+		stage, result, _ := strings.Cut(expected, ":")
+		name := "opentofu_up_stages_total"
+		labels := map[string]string{"mode": mode, "stage": stage, "result": result}
+		if stage == "recovery" {
+			name = "opentofu_up_recovery_total"
+			labels = map[string]string{"result": result}
+		}
+		if metric.Name != name || metric.Kind != "counter" || metric.NumberType != "int64" || metric.Op != "add" || metric.Value != 1 || !reflect.DeepEqual(metric.Labels, labels) {
+			t.Fatalf("metrics: %+v, want %s %v", metric, name, labels)
+		}
 	}
 }
 func TestPreflightPreventsApply(t *testing.T) {
@@ -725,6 +768,7 @@ func TestMissingEmergencyStateAndOutboxSymlink(t *testing.T) {
 	if e != nil || env.Output.OK || len(env.Objects) != 0 || env.Output.Stage != "apply" {
 		t.Fatal(e, env.Output)
 	}
+	assertStageMetrics(t, env.Metrics, i.Mode, "plan:changed", "apply:failed", "recovery:no_draft")
 	link := filepath.Join(t.TempDir(), "out")
 	if e = os.Symlink(t.TempDir(), link); e != nil {
 		t.Fatal(e)

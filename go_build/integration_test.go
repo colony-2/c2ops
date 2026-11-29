@@ -70,9 +70,10 @@ func invoke(t *testing.T, r Request, wantSuccess bool, expectedFailure ...string
 	c.Stderr = &stderr
 	e := c.Run()
 	if !wantSuccess {
-		if e == nil || stdout.Len() != 0 || stderr.Len() == 0 {
+		if e == nil || stderr.Len() == 0 {
 			t.Fatalf("invalid failure: %v stdout=%s stderr=%s", e, stdout.String(), stderr.String())
 		}
+		assertBuildFailureEnvelope(t, stdout.Bytes())
 		if _, err := os.Stat(filepath.Join(r.Outbox, "go-build")); !os.IsNotExist(err) {
 			t.Fatal("failed op exposed final outputs")
 		}
@@ -90,12 +91,14 @@ func invoke(t *testing.T, r Request, wantSuccess bool, expectedFailure ...string
 		t.Fatal("oversized output")
 	}
 	var envelope struct {
-		Output Output `json:"output"`
+		Output  Output        `json:"output"`
+		Metrics *buildMetrics `json:"metrics"`
 	}
 	if e = json.Unmarshal(stdout.Bytes(), &envelope); e != nil {
 		t.Fatal(e)
 	}
 	o := envelope.Output
+	assertBuildSuccessMetrics(t, envelope.Metrics, o)
 	if o.Intent != r.Intent || o.Provenance.SDK.ResolvedVersion != o.Provenance.SDK.ActualVersion {
 		t.Fatal("invalid output identity")
 	}
@@ -443,8 +446,16 @@ func TestRealB08_B11_B14_B15_B19FailureBoundaries(t *testing.T) {
 				}
 				return nil, nil
 			}
-			if _, e := buildWith(context.Background(), r, runFake); e == nil {
+			metrics := new(buildMetrics)
+			if _, e := buildWith(context.WithValue(context.Background(), buildMetricsKey{}, metrics), r, runFake); e == nil {
 				t.Fatal("failed target/SDK succeeded")
+			}
+			if kind == "failed target" {
+				if len(metrics.Mutations) != 2 || metrics.Mutations[0]["labels"].(map[string]string)["result"] != "passed" || metrics.Mutations[1]["labels"].(map[string]string)["result"] != "failed" {
+					t.Fatalf("want only the two attempted targets, got %+v", metrics.Mutations)
+				}
+			} else if len(metrics.Mutations) != 0 {
+				t.Fatalf("pre-target failure reported metrics: %+v", metrics.Mutations)
 			}
 			if kind != "failed target" && buildCalls != 0 {
 				t.Fatal("compiled before SDK verified")
@@ -483,9 +494,10 @@ func TestRealB16OpCancellation(t *testing.T) {
 	go func() { done <- c.Wait() }()
 	select {
 	case e := <-done:
-		if e == nil || stdout.Len() != 0 {
+		if e == nil {
 			t.Fatalf("cancelled operation reported success: %v %s", e, stdout.String())
 		}
+		assertBuildFailureEnvelope(t, stdout.Bytes())
 	case <-time.After(5 * time.Second):
 		cancel()
 		t.Fatal("operation failed to cancel")

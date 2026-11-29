@@ -21,7 +21,19 @@ import (
 )
 
 type opEnvelope struct {
-	Output map[string]any `json:"output"`
+	Output  map[string]any `json:"output"`
+	Metrics *struct {
+		Version   int `json:"version"`
+		Mutations []struct {
+			Name       string            `json:"name"`
+			Kind       string            `json:"kind"`
+			NumberType string            `json:"number_type"`
+			Op         string            `json:"op"`
+			Unit       string            `json:"unit"`
+			Value      int64             `json:"value"`
+			Labels     map[string]string `json:"labels"`
+		} `json:"mutations"`
+	} `json:"metrics"`
 }
 
 type openAIRequest struct {
@@ -101,6 +113,133 @@ func TestLiteLLMOpIntegration(t *testing.T) {
 		requests := server.Requests()
 		require.Len(t, requests, 1)
 		require.NotNil(t, requests[0].Body["response_format"])
+	})
+}
+
+func TestPackagedUsageProvenance(t *testing.T) {
+	if os.Getenv("C2OPS_TEST_FLAKE") == "" && os.Getenv("C2OPS_VERIFY_METRICS") != "1" {
+		t.Skip("set C2OPS_TEST_FLAKE to the built candidate package")
+	}
+	assertUsage := func(t *testing.T, env opEnvelope, model, source string, want map[string]int64) {
+		t.Helper()
+		if len(want) == 0 {
+			require.Nil(t, env.Metrics)
+			return
+		}
+		require.NotNil(t, env.Metrics)
+		require.Equal(t, 1, env.Metrics.Version)
+		got := map[string]int64{}
+		for _, metric := range env.Metrics.Mutations {
+			require.Equal(t, "llm_tokens_total", metric.Name)
+			require.Equal(t, "counter", metric.Kind)
+			require.Equal(t, "int64", metric.NumberType)
+			require.Equal(t, "{token}", metric.Unit)
+			require.Equal(t, "add", metric.Op)
+			key := metric.Labels["token_type"]
+			require.Equal(t, map[string]string{"op": "litellm", "provider": "openai", "model": model, "model_source": source, "token_type": key}, metric.Labels)
+			require.NotContains(t, got, key)
+			got[key] = metric.Value
+		}
+		require.Equal(t, want, got)
+	}
+	for _, tc := range []struct {
+		name                    string
+		usage                   map[string]int64
+		schema, reject, invalid bool
+		want                    map[string]int64
+	}{
+		{"measured", map[string]int64{"prompt_tokens": 9007199254740993, "completion_tokens": 7}, false, false, false, map[string]int64{"input": 9007199254740993, "output": 7}},
+		{"missing usage", nil, false, false, false, nil},
+		{"partial usage", map[string]int64{"completion_tokens": 7}, false, false, false, map[string]int64{"output": 7}},
+		{"hint retry", map[string]int64{"prompt_tokens": 11}, true, true, false, map[string]int64{"input": 11}},
+		{"invalid JSON", map[string]int64{"prompt_tokens": 11}, true, false, true, map[string]int64{"input": 11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newOpenAIServer(t, func(req openAIRequest, _ int) (int, any) {
+				if tc.reject && req.Body["response_format"] != nil {
+					return http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "schema not supported"}}
+				}
+				content := `{"answer":42}`
+				if tc.invalid {
+					content = "invalid"
+				}
+				body := chatCompletionResponse("gpt-4.1-mini", content)
+				if tc.usage == nil {
+					delete(body, "usage")
+				} else {
+					body["usage"] = tc.usage
+				}
+				return http.StatusOK, body
+			})
+			input := map[string]any{"provider": "openai", "model": "gpt-4.1-mini", "prompt": "fixture"}
+			if tc.schema {
+				input["response_schema"] = map[string]any{"type": "object"}
+			}
+			envVars := localOpenAIEnv(server)
+			envVars["OPENAI_API_KEY"] = "dummy"
+			env, stdout, stderr, err := runPackagedOp(t, input, envVars)
+			if tc.invalid {
+				require.Error(t, err)
+				require.Nil(t, env.Output)
+			} else {
+				require.NoError(t, err, "stdout=%s stderr=%s", stdout, stderr)
+			}
+			assertUsage(t, env, "gpt-4.1-mini", "reported", tc.want)
+			if tc.reject {
+				require.Contains(t, stderr, "Give Feedback / Get Help")
+				requests := server.Requests()
+				require.Len(t, requests, 2)
+				require.NotNil(t, requests[0].Body["response_format"])
+				require.Nil(t, requests[1].Body["response_format"])
+			}
+		})
+	}
+	for _, test := range []struct{ name, reported, configured, model, source string }{
+		{"reported hostname", "gpt-gateway.internal", "gpt-4.1-mini", "gpt-4.1-mini", "configured"},
+		{"both hostnames", "gpt-4.1.internal", "gpt-gateway.internal", "unknown", "unknown"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := newOpenAIServer(t, func(req openAIRequest, _ int) (int, any) {
+				require.Equal(t, test.configured, req.Body["model"])
+				body := chatCompletionResponse(test.reported, "answer")
+				body["usage"] = map[string]int64{"prompt_tokens": 11}
+				return http.StatusOK, body
+			})
+			input := map[string]any{"provider": "openai", "model": test.configured, "prompt": "fixture"}
+			envVars := localOpenAIEnv(server)
+			envVars["OPENAI_API_KEY"] = "dummy"
+			env, stdout, stderr, err := runPackagedOp(t, input, envVars)
+			require.NoError(t, err, "stdout=%s stderr=%s", stdout, stderr)
+			require.Equal(t, test.reported, env.Output["model"])
+			assertUsage(t, env, test.model, test.source, map[string]int64{"input": 11})
+		})
+	}
+	t.Run("unverified Ollama estimates", func(t *testing.T) {
+		server := newOpenAIServer(t, func(req openAIRequest, _ int) (int, any) {
+			require.Equal(t, "/api/chat", req.Path)
+			return http.StatusOK, map[string]any{"model": "llama3", "message": map[string]string{"role": "assistant", "content": "some estimated output tokens"}, "done": true, "done_reason": "stop"}
+		})
+		env, stdout, stderr, err := runPackagedOp(t, map[string]any{"provider": "openai", "model": "ollama_chat/llama3", "prompt": "some estimated input tokens"}, map[string]string{"OLLAMA_API_BASE": server.server.URL})
+		require.NoError(t, err, "stdout=%s stderr=%s", stdout, stderr)
+		usage := env.Output["usage"].(map[string]any)
+		require.Positive(t, usage["prompt_tokens"].(float64))
+		require.Positive(t, usage["completion_tokens"].(float64))
+		assertUsage(t, env, "", "", nil)
+	})
+	t.Run("unmetered failure guidance", func(t *testing.T) {
+		server := newOpenAIServer(t, func(req openAIRequest, _ int) (int, any) {
+			require.Equal(t, "/api/chat", req.Path)
+			return http.StatusBadRequest, map[string]any{"error": "ollama fixture failure"}
+		})
+		input := map[string]any{"provider": "ollama_chat", "model": "llama3", "prompt": "fixture"}
+		env, stdout, stderr, err := runPackagedOp(t, input, map[string]string{"OLLAMA_API_BASE": server.server.URL})
+		require.Error(t, err)
+		require.NotEmpty(t, server.Requests())
+		require.Empty(t, stdout)
+		require.Contains(t, stderr, "ollama fixture failure")
+		require.Contains(t, stderr, "Give Feedback / Get Help")
+		require.Contains(t, stderr, "LiteLLM.Info:")
+		assertUsage(t, env, "", "", nil)
 	})
 }
 

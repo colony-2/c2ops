@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/colony-2/c2ops/codex/pkg/checkpoint"
+	"github.com/colony-2/c2ops/codex/pkg/codex"
 )
 
 type ExternalRef struct {
@@ -28,12 +29,14 @@ type Result[O any] struct {
 	Output       O
 	ArtifactRefs map[string]ArtifactRef
 	Objects      map[string]checkpoint.Draft
+	Metrics      *codex.MetricReport
 }
 
 type envelope[O any] struct {
 	Output       O                           `json:"output,omitempty"`
 	ArtifactRefs map[string]ArtifactRef      `json:"artifact_refs,omitempty"`
 	Objects      map[string]checkpoint.Draft `json:"objects,omitempty"`
+	Metrics      *codex.MetricReport         `json:"metrics,omitempty"`
 }
 
 func NewExternalArtifactRef(name string, url string, expand bool) ArtifactRef {
@@ -49,6 +52,15 @@ func NewExternalArtifactRef(name string, url string, expand bool) ArtifactRef {
 
 func Main[I any, O any](run func(context.Context, I) (Result[O], error)) {
 	os.Exit(Run(run))
+}
+
+func MainMetered[I any, O any](op string, run func(context.Context, I) (Result[O], error)) {
+	Main(func(ctx context.Context, input I) (Result[O], error) {
+		ctx, report := codex.WithTaskMetrics(ctx, op)
+		result, err := run(ctx, input)
+		result.Metrics = report()
+		return result, err
+	})
 }
 
 func Run[I any, O any](run func(context.Context, I) (Result[O], error)) int {
@@ -67,11 +79,18 @@ func Run[I any, O any](run func(context.Context, I) (Result[O], error)) int {
 		Output:       result.Output,
 		ArtifactRefs: result.ArtifactRefs,
 		Objects:      result.Objects,
+		Metrics:      result.Metrics,
 	}
 	if err != nil {
 		env.Objects = nil
+		var diagnostic any
 		if hasEnvelopeData(env) {
-			if encodeErr := json.NewEncoder(os.Stdout).Encode(env); encodeErr != nil {
+			diagnostic = env
+		} else if env.Metrics != nil {
+			diagnostic = map[string]any{"output": nil, "metrics": env.Metrics}
+		}
+		if diagnostic != nil {
+			if encodeErr := json.NewEncoder(os.Stdout).Encode(diagnostic); encodeErr != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "encode output: %v\n", encodeErr)
 				return 1
 			}

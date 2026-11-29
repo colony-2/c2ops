@@ -107,10 +107,63 @@ def credential_permission_cases(root, out):
     return results
 
 
+def matrix_case(root, out):
+    """Exercise the real hook awaits with an unasserted collector cell."""
+    hook_path = '.c2/recipes/hooks/build/verify.yaml'
+    hook = (root / hook_path).read_text().replace('context.workflow.cell', '"collector"')
+    (out / 'matrix-hook.yaml').write_text(hook)
+    grant = {'jobdb': {'jobs': {'submit': True}, 'secrets': {'resolve': ['gitvend_base_token']}}}
+    caller = {'id': 'caller', 'perms': grant, 'sequence': [{
+        'id': 'hook', 'include': 'cell://' + hook_path,
+        'inputs': {'candidate': 'candidate', 'base': 'base', 'target_directory': '.'},
+    }], 'outputs': {key: '${{ sequence.hook.outputs.' + key + ' }}'
+                    for key in ('status', 'artifact_refs')}}
+    (out / 'matrix-caller.yaml').write_text(json.dumps(caller))
+    evidence = ('verification.md', 'verification.json', 'evidence.tar.gz')
+    child = {'id': 'platform-fixture', 'input_schema': {'status': {'type': 'string', 'required': True}},
+             'inputs': {'status': '${{ inputs.status }}'},
+             'sequence': [{'id': 'report', 'op': 'command_execution', 'inputs': {'run': 'exit 1'}}],
+             'outputs': {'status': '${{ inputs.status }}', 'artifact_refs': {
+                 name: '${{ sequence.report.artifacts[' + json.dumps(name) + '] }}' for name in evidence}}}
+    (out / 'matrix-child.yaml').write_text(json.dumps(child))
+    cases = []
+    for status in ('passed', 'failed'):
+        children = [{'bind': platform, 'recipe': 'matrix-child.yaml', 'cell': 'child', 'await': 'terminal',
+                     'inputs': {'status': status if platform == 'arm' else 'passed'}}
+                    for platform in ('mac', 'amd', 'arm')]
+        launch = {'match': {'node_path': 'caller/hook/c2ops-verify/launch'}, 'behavior': {
+            'mode': 'return', 'effects': {'children': children},
+            'outputs_expr': '{"success": true, "stdout": json_encode({"aarch64-darwin": children.mac, '
+                            '"x86_64-linux": children.amd, "aarch64-linux": children.arm})}'}}
+        report = {'match': {'node_path': 'platform-fixture/report', 'cell': 'child'}, 'behavior': {
+            'mode': 'return', 'artifacts': {name: 'fixture-' + name for name in evidence}}}
+        cases.append({'id': 'matrix-' + status, 'type': 'integration_case', 'inputs': {},
+                      'runtime': {'cells': {'root': {'file_sources': {hook_path: 'matrix-hook.yaml'}}, 'child': {}},
+                                  'config': {'_c2j_hook_policy_tenant': {'version': 1, 'hooks': {
+                                      hook_path: {'perms': grant, 'source_trust': {
+                                          'jobdb.jobs.submit': {'mode': 'candidate'},
+                                          'jobdb.secrets.resolve': {'gitvend_base_token': {'mode': 'candidate'}},
+                                      }}}}}},
+                      'mocks': {'ops': [launch] + [report] * len(children)},
+                      'assertions': [{'type': 'output_equals', 'path': 'status', 'value': status},
+                                     {'type': 'cel_true', 'expr': 'size(outputs.artifact_refs) == 9 && '
+                                      'outputs.artifact_refs.all(key, outputs.artifact_refs[key].kind == "stored")'},
+                                     {'type': 'cel_true', 'expr': 'repositories.root.clean && '
+                                      'repositories.root.new_commits == 0'}]})
+    suite_path = out / 'matrix.test.json'
+    suite_path.write_text(json.dumps({'recipe': 'matrix-caller.yaml', 'cases': cases}))
+    command = ['c2j', 'test', 'run', '--file', str(suite_path), '--out-dir', str(out / 'matrix'),
+               '--case-timeout', '2m']
+    with (out / 'matrix.log').open('wb') as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+    print('matrix', result.returncode, flush=True)
+    return {'case': 'matrix', 'command': command, 'returncode': result.returncode}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='Scratch directory outside the repository')
-    parser.add_argument('--case', choices=('absent', 'null', 'value', 'failed', 'native', 'gha', 'release-pack', 'release-pack-failed', 'tooling', 'tooling-missing-makefile', 'opentofu-failed', 'opentofu', 'credentials'),
+    parser.add_argument('--case', choices=('absent', 'null', 'value', 'failed', 'native', 'gha', 'release-pack', 'release-pack-failed', 'tooling', 'tooling-missing-makefile', 'opentofu-failed', 'opentofu', 'credentials', 'matrix'),
                         help='native runs manifests; gha runs tooling and both GHA suites using declared operation tools')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -125,7 +178,9 @@ def main():
     results = []
     if args.case in (None, 'credentials'):
         results.extend(credential_permission_cases(root, out))
-    for case in (() if args.case == 'credentials' else (args.case,) if args.case else ('absent', 'null', 'value', 'failed', 'release-pack-failed', 'opentofu-failed')):
+    if args.case in (None, 'matrix'):
+        results.append(matrix_case(root, out))
+    for case in (() if args.case in ('credentials', 'matrix') else (args.case,) if args.case else ('absent', 'null', 'value', 'failed', 'release-pack-failed', 'opentofu-failed')):
         mocks = []
         for name in verify.ALL_TASKS:
             log = 'fixture command evidence for ' + name + '\n'

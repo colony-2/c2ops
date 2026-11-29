@@ -8,7 +8,7 @@ import (
 	"github.com/colony-2/c2ops/codex/pkg/codex"
 )
 
-func main() { extensioncmd.Main(run) }
+func main() { extensioncmd.MainMetered("codex", run) }
 
 func run(ctx context.Context, input codex.ExecOpInput) (extensioncmd.Result[codex.ExecOpOutput], error) {
 	output, err := codex.Run(ctx, input)

@@ -13,6 +13,10 @@ every release output at the exact candidate SHA. The hook exports per-system
 reports and task logs. After merge, publish returns the package manifests and
 retains the release outputs in Cachix.
 
+Result collection uses isolated empty workspaces. These name the c2ops repository
+explicitly because the runtime can know the job's cell name without having a
+repository assertion for that cell. Empty workspaces do not fetch a checkout.
+
 Each named const operation independently declares its pinned tools. It copies
 candidate files (including untracked inputs, excluding `.git`) into a temporary
 directory and isolates generated outputs and caches there. No global Git or Go

@@ -78,4 +78,6 @@ type Options struct {
 	// The task without its artifact prefix, used only for native-schema fallback.
 	// Empty preserves the original prompt for direct Execute and skill.run callers.
 	schemaFallbackPrompt string
+	metricsRuntime       string
+	repairKind           string
 }

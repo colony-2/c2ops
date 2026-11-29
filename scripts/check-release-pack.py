@@ -81,7 +81,7 @@ def check(executable, *, empty_path=False, manifest=None):
             assert result.returncode == 0, result.stderr
             assert not result.stderr, result.stderr
             envelope = json.loads(result.stdout)
-            assert set(envelope) == {'output'} and len(result.stdout.encode()) <= 128*1024
+            assert set(envelope) == {'output', 'metrics'} and len(result.stdout.encode()) <= 128*1024
             output = envelope['output']
             if schemas:
                 Draft202012Validator(schemas['output_schema']).validate(output)
@@ -89,6 +89,19 @@ def check(executable, *, empty_path=False, manifest=None):
             descriptors = output['files']
             assert len(descriptors) == 5
             archives = descriptors[:-1]
+            bounds = [1 << 20, 4 << 20, 16 << 20, 64 << 20, 128 << 20]
+            mutations = []
+            for archive in archives:
+                size = archive['size']
+                buckets = [0] * (len(bounds) + 1)
+                buckets[sum(size > bound for bound in bounds)] = 1
+                mutations.append(dict(
+                    name='release_pack_archive_size_bytes', kind='histogram', number_type='int64',
+                    op='merge', unit='By', bounds=bounds,
+                    labels={key: archive[key] for key in ('goos', 'goarch')},
+                    delta=dict(count=1, sum=size, min=size, max=size, bucket_counts=buckets),
+                ))
+            assert envelope['metrics'] == dict(version=1, mutations=mutations)
             names = [d['name'] for d in archives]
             assert names == sorted(names)
             assert descriptors[-1]['name'] == 'checksums.txt'

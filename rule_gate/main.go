@@ -10,10 +10,16 @@ import (
 
 func main() {
 	extensioncmd.Main(func(ctx context.Context, input rulegate.Input) (extensioncmd.Result[rulegate.Output], error) {
-		output, err := rulegate.Evaluate(ctx, input)
-		if err != nil {
-			return extensioncmd.Result[rulegate.Output]{}, fmt.Errorf("rule_gate: %w", err)
+		metrics := new(extensioncmd.MetricReport)
+		output, err := rulegate.EvaluateObserved(ctx, input, func(kind rulegate.RuleType, result string) {
+			metrics.ObserveRule(string(kind), result)
+		})
+		if metrics.Version == 0 {
+			metrics = nil
 		}
-		return extensioncmd.Result[rulegate.Output]{Output: output}, nil
+		if err != nil {
+			return extensioncmd.Result[rulegate.Output]{Metrics: metrics}, fmt.Errorf("rule_gate: %w", err)
+		}
+		return extensioncmd.Result[rulegate.Output]{Output: output, Metrics: metrics}, nil
 	})
 }

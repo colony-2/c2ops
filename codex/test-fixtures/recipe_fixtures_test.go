@@ -61,6 +61,12 @@ func TestRecipeFixtures(t *testing.T) {
 		recipePath := filepath.Join(fixturesRootDir(t), "recipes", recipeName+".yaml")
 
 		t.Run(recipeName, func(t *testing.T) {
+			if recipeName == "codex-metrics" && os.Getenv("C2OPS_TEST_FLAKE") == "" {
+				if os.Getenv("C2OPS_VERIFY_METRICS") == "1" {
+					t.Fatal("metrics verification requires candidate packages")
+				}
+				t.Skip("set C2OPS_TEST_FLAKE to the locally built candidate")
+			}
 			activityRegistry, err := workerops.NewActivityRegistry()
 			require.NoError(t, err)
 			deps := coreops.NewServiceDepsBuilder().Build()
@@ -97,6 +103,10 @@ func TestRecipeFixtures(t *testing.T) {
 					}
 
 					require.NoError(t, err)
+					if recipeName == "codex-metrics" {
+						assertRecipeTokenMetrics(t, result)
+						assertRecipeSizeMetrics(t, result)
+					}
 					for key, want := range tc.Want {
 						require.Equal(t, want, result[key], "unexpected output for %s", key)
 					}
@@ -133,7 +143,7 @@ func installStubCodex(t *testing.T) string {
 	stubPath := filepath.Join(stubDir, "codex")
 	stub := `#!/usr/bin/env bash
 set -euo pipefail
-if [[ ${1:-} == --version ]]; then echo codex-cli 0.157.1; exit 0; fi
+if [[ ${1:-} == --version ]]; then echo codex-cli 0.161.0; exit 0; fi
 prompt="${@: -1}"
 cmd=""
 command_pattern="^bash -lc '(.*)'$"
@@ -164,7 +174,7 @@ for name in ['state_5', 'thread_history_1', 'goals_1', 'queue_1', 'memories_1']:
         db.execute('INSERT OR IGNORE INTO threads VALUES (?, ?, ?)', ('fixture-session', str(rollout), os.getcwd()))
 PYCODE
 bash -lc "$cmd"
-printf '%s\n' '{"type":"session.created","session_id":"fixture-session"}'
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture-session"}'
 printf '%s\n' '{"type":"turn.started"}'
 has_schema=false
 for arg in "$@"; do
@@ -175,11 +185,77 @@ if $has_schema; then
 else
   printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_message","text":"done"}}'
 fi
-printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+if [[ ${C2OPS_FIXTURE_INPUT_TOKENS:-} == 0 ]]; then
+  printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}'
+else
+  printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":1}}\n' "${C2OPS_FIXTURE_INPUT_TOKENS:-1}"
+fi
 `
 	require.NoError(t, os.WriteFile(stubPath, []byte(stub), 0o755))
 
 	return stubPath
+}
+
+func assertRecipeTokenMetrics(t *testing.T, output map[string]any) {
+	t.Helper()
+	for key, expected := range map[string]map[string]int64{
+		"success_metrics": {"input": 9007199254740993, "output": 1},
+		"caught_metrics":  {"input": 7, "output": 1},
+		"job_metrics":     {"input": 9007199254741000, "output": 2},
+		"c2j_metrics":     {"input": 9007199254741000, "output": 2},
+		"omitted_metrics": {},
+	} {
+		t.Run(key, func(t *testing.T) {
+			snapshot, ok := output[key].(map[string]any)
+			require.True(t, ok, "missing metric snapshot: %s", key)
+			series := snapshot["series"].(map[string]any)
+			points, _ := series["llm_tokens_total"].([]any)
+			got := map[string]int64{}
+			for _, entry := range points {
+				point := entry.(map[string]any)
+				labels := point["labels"].(map[string]any)
+				kind := labels["token_type"].(string)
+				require.NotContains(t, got, kind)
+				require.Equal(t, map[string]any{"op": "codex", "provider": "unknown", "model": "gpt-5.3-codex", "model_source": "configured", "token_type": kind}, labels)
+				value, valid := point["value"].(int)
+				require.True(t, valid, "metric must survive as an exact integer: %T", point["value"])
+				got[kind] = int64(value)
+			}
+			require.Equal(t, expected, got)
+		})
+	}
+	require.Equal(t, true, output["caught"])
+	require.Empty(t, output["failed_artifacts"])
+	require.Nil(t, output["failed_session"])
+	caughtSeries := output["caught_metrics"].(map[string]any)["series"].(map[string]any)
+	validations := caughtSeries["codex_validations_total"].([]any)
+	require.Len(t, validations, 1)
+	validation := validations[0].(map[string]any)
+	require.Equal(t, 1, validation["value"])
+	require.Equal(t, map[string]any{"op": "codex", "check": "schema_response", "result": "failed"}, validation["labels"])
+	_, ok, err := objects.Parse(output["session"])
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func assertRecipeSizeMetrics(t *testing.T, output map[string]any) {
+	t.Helper()
+	for _, key := range []string{"job_metrics", "c2j_metrics"} {
+		t.Run(key+"_histogram", func(t *testing.T) {
+			snapshot := output[key].(map[string]any)
+			series := snapshot["series"].(map[string]any)
+			points := series["release_pack_archive_size_bytes"].([]any)
+			require.Equal(t, []any{map[string]any{
+				"name": "release_pack_archive_size_bytes", "kind": "histogram", "number_type": "int64", "unit": "By",
+				"labels": map[string]any{"goos": "linux", "goarch": "amd64"},
+				"bounds": []any{1048576, 4194304, 16777216, 67108864, 134217728},
+				"histogram": map[string]any{"count": 5, "sum": 271581185, "min": 1048575, "max": 134217729,
+					"bucket_counts": []any{2, 1, 0, 0, 1, 1}},
+			}}, points)
+			coverage := snapshot["coverage"].(map[string]any)
+			require.Empty(t, coverage["diagnostics"])
+		})
+	}
 }
 
 func fixturesRootDir(t *testing.T) string {
@@ -227,7 +303,7 @@ func fixtureRecipeYAML(t *testing.T, path string) []byte {
 	override = func(value any) {
 		switch node := value.(type) {
 		case map[string]any:
-			if coordinate, ok := node["op"].(string); ok && coordinate != "command_execution" {
+			if coordinate, ok := node["op"].(string); ok && coordinate != "command_execution" && coordinate != "./fixture-size-metrics" {
 				require.True(t, strings.HasPrefix(coordinate, "nix:github:colony-2/c2ops/published#"), "fixture must use a public op coordinate: %s", coordinate)
 				if source := os.Getenv("C2OPS_TEST_CODEX_SOURCE_MANIFEST"); source != "" && coordinate == "nix:github:colony-2/c2ops/published#codex" {
 					node["op"] = "./artifact-codex"
@@ -239,8 +315,10 @@ func fixtureRecipeYAML(t *testing.T, path string) []byte {
 				node["op"] = strings.TrimSpace(string(output))
 
 			}
-			for _, child := range node {
-				override(child)
+			for key, child := range node {
+				if key != "inputs" {
+					override(child)
+				}
 			}
 		case []any:
 			for _, child := range node {
@@ -265,6 +343,19 @@ func createFixtureRepo(t *testing.T, primaryPath string, secondaryPaths []string
 	}
 
 	require.NoError(t, initFixtureRepo(repoDir))
+	if filepath.Base(primaryPath) == "codex-metrics.yaml" {
+		manifest := `name: fixture-size-metrics
+command: [cat]
+input_schema:
+  type: object
+  required: [output, metrics]
+  properties: {output: {type: object}, metrics: {type: object}}
+output_schema: {type: object}
+`
+		dir := filepath.Join(repoDir, "fixture-size-metrics")
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "op.yaml"), []byte(manifest), 0644))
+	}
 	if source := os.Getenv("C2OPS_TEST_CODEX_SOURCE_MANIFEST"); source != "" {
 		data, err := os.ReadFile(filepath.Join(source, "op.yaml"))
 		require.NoError(t, err)

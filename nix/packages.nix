@@ -129,7 +129,7 @@ let
           export XDG_CONFIG_HOME="$TMPDIR/release-pack-config"
           mkdir -p "$XDG_CONFIG_HOME"
         '';
-      } // lib.optionalAttrs (builtins.elem module [ "go_build" "codex" ]) {
+      } // lib.optionalAttrs (builtins.elem module [ "go_build" "codex" "rule_gate" ]) {
         # Keep telemetry/config writes inside this build, including goModules.
         # Never create /homeless-shelter on an unsandboxed local builder.
         preBuild = ''

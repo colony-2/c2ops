@@ -44,6 +44,27 @@ func TestEvaluateReturnsResultsMapForFailedRulesOnly(t *testing.T) {
 	require.Equal(t, "reviews/review-pack.json", output.Results["review_pack_json"].Details["inbox_path"])
 }
 
+func TestEvaluateObservesOnlyAttemptedRules(t *testing.T) {
+	root := testRoots(t)
+	passed, failed := true, false
+	require.NoError(t, os.Symlink("loop", filepath.Join(root.worktree, "loop")))
+	input := Input{
+		WorktreePath: root.worktree,
+		Rules: []Rule{
+			{ID: "passed", Type: RuleAssert, Message: "pass", Value: &passed},
+			{ID: "failed", Type: RuleAssert, Message: "fail", Value: &failed},
+			{ID: "error", Type: RuleFileExists, Message: "error", Path: "loop"},
+			{ID: "untouched", Type: RuleAssert, Message: "unreached", Value: &passed},
+		},
+	}
+	var observed []string
+	_, err := EvaluateObserved(context.Background(), input, func(ruleType RuleType, result string) {
+		observed = append(observed, string(ruleType)+":"+result)
+	})
+	require.ErrorContains(t, err, `rule "error"`)
+	require.Equal(t, []string{"assert:passed", "assert:failed", "file_exists:error"}, observed)
+}
+
 func TestAssertRule(t *testing.T) {
 	value := false
 	output, err := Evaluate(context.Background(), Input{

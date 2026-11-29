@@ -143,12 +143,13 @@ type skillRunContractOutput struct {
 }
 
 type skillRunOutputValidation struct {
-	source string
-	path   string
-	raw    string
-	parsed interface{}
-	valid  bool
-	errors []string
+	skipped bool
+	source  string
+	path    string
+	raw     string
+	parsed  interface{}
+	valid   bool
+	errors  []string
 }
 
 type skillRunStatusValidation struct {
@@ -233,12 +234,14 @@ func RunSkill(ctx context.Context, input SkillRunInput) (result SkillRunOutput, 
 	applyStatusValidation(&output, statusValidation)
 
 	outputValidation := validateSkillRunOutput(paths.Outbox, execOutput.ResponseText, outputSpec, shouldSkipOutputRequirement(execOutput, outputSpec))
+	observeSkillValidation(ctx, statusValidation, outputValidation)
 	repairAttempts := execOutput.OutputRepairAttempts
 	for shouldRepairSkillRunOutput(outputValidation, outputSpec, execOutput) && repairAttempts < outputSpec.RepairMaxAttempts {
 		repairAttempts++
 		progress(ctx, "skill.repair", map[string]any{"attempt": repairAttempts})
 		repairPrompt := renderRunSkillRepairPrompt(skill, outputSpec, outputValidation)
 		repairInput := execInput
+		repairInput.repairKind = "artifact"
 		repairExecOutput, repairErr := runCodexActivityPrepared(ctx, repairInput, repairPrompt, paths, configuredSkillDirs, skillsInstalled)
 		repairExecOutput.Events = append(execOutput.Events, repairExecOutput.Events...)
 		repairExecOutput.Items = append(execOutput.Items, repairExecOutput.Items...)
@@ -252,8 +255,10 @@ func RunSkill(ctx context.Context, input SkillRunInput) (result SkillRunOutput, 
 		}
 		execOutput = repairExecOutput
 		output = newSkillRunOutput(skill, execOutput, outputSpec)
-		applyStatusValidation(&output, validateSkillRunStatusContract(paths.Outbox, input.StatusContract.Path))
+		statusValidation = validateSkillRunStatusContract(paths.Outbox, input.StatusContract.Path)
+		applyStatusValidation(&output, statusValidation)
 		outputValidation = validateSkillRunOutput(paths.Outbox, execOutput.ResponseText, outputSpec, shouldSkipOutputRequirement(execOutput, outputSpec))
+		observeSkillValidation(ctx, statusValidation, outputValidation)
 	}
 
 	applyOutputValidation(&output, outputValidation, outputSpec, repairAttempts)
@@ -472,6 +477,7 @@ func validateSkillRunOutput(outbox string, assistantSummary string, spec normali
 		if err != nil {
 			if skipRequired && os.IsNotExist(err) {
 				result.valid = true
+				result.skipped = true
 				return result
 			}
 			result.errors = append(result.errors, fmt.Sprintf("read output artifact %q: %v", spec.Path, err))
@@ -507,6 +513,20 @@ func validateSkillRunOutput(outbox string, assistantSummary string, spec normali
 
 	result.valid = true
 	return result
+}
+
+func observeSkillValidation(ctx context.Context, status skillRunStatusValidation, output skillRunOutputValidation) {
+	meter := metricsFrom(ctx)
+	if status.path != "" {
+		meter.validation("skill_status", status.valid)
+	}
+	if !output.skipped {
+		check := "skill_response"
+		if output.source == outputSourceArtifact {
+			check = "skill_artifact"
+		}
+		meter.validation(check, output.valid)
+	}
 }
 
 func validateSkillRunStatusContract(outbox string, statusPath string) skillRunStatusValidation {

@@ -194,5 +194,12 @@ func pack(ctx context.Context, r Request) ([]byte, error) {
 	if e = ctx.Err(); e != nil {
 		return nil, e
 	}
+	if metrics := archiveMetrics(files); metrics != nil {
+		result["metrics"] = metrics
+		b, e = json.Marshal(result)
+		if e != nil {
+			return nil, errors.New("cannot serialize result")
+		}
+	}
 	return append(b, '\n'), nil
 }

@@ -10,6 +10,10 @@ import (
 )
 
 func Evaluate(ctx context.Context, input Input) (Output, error) {
+	return EvaluateObserved(ctx, input, nil)
+}
+
+func EvaluateObserved(ctx context.Context, input Input, observe func(ruleType RuleType, result string)) (Output, error) {
 	_ = ctx
 	if err := Validate(input); err != nil {
 		return Output{}, err
@@ -27,6 +31,16 @@ func Evaluate(ctx context.Context, input Input) (Output, error) {
 
 	for _, rule := range input.Rules {
 		passed, result, err := evaluateRule(input, rule)
+		if observe != nil {
+			switch {
+			case err != nil:
+				observe(rule.Type, "error")
+			case passed:
+				observe(rule.Type, "passed")
+			default:
+				observe(rule.Type, "failed")
+			}
+		}
 		if err != nil {
 			return Output{}, fmt.Errorf("rule %q: %w", rule.ID, err)
 		}

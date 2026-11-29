@@ -41,7 +41,7 @@ sequence:
   when: inputs.package_job != ''
   op: recipe.await_result
   const: true
-  workspace: {cell: '${{ context.workflow.cell }}', initial: empty}
+  workspace: {cell: '${{ context.workflow.cell }}', repo: github.com/colony-2/c2ops, initial: empty}
   inputs:
     target: {job: '${{ inputs.package_job }}'}
     wait: {'on': job, condition: success}

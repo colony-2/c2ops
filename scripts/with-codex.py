@@ -19,6 +19,8 @@ def main():
         "eval", "--json", "--apply", "p: { path = p.outPath; version = p.version; }",
         f"{flake}#codex-cli",
     ))
+    if os.environ.get("C2OPS_VERIFY_METRICS") == "1" and package["version"] != "0.161.0":
+        parser.error(f"metrics fixtures require pinned Codex 0.161.0, got {package['version']}")
     nix("build", "--no-link", "--max-jobs", "0", "--builders", "", package["path"])
     binary = package["path"] + "/bin/codex"
     command = args.command

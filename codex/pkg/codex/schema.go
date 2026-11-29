@@ -99,6 +99,7 @@ func Execute(ctx context.Context, opts Options) (Result, string, string, string,
 			if validationErr == nil {
 				validationErr = compiled.Validate(value)
 			}
+			metricsFrom(ctx).validation("schema_response", validationErr == nil)
 			if validationErr == nil {
 				valid = true
 				result.Response = json.RawMessage(strings.TrimSpace(result.ResponseText))
@@ -112,6 +113,7 @@ func Execute(ctx context.Context, opts Options) (Result, string, string, string,
 			return result, stdout, stderr, dir, nil
 		}
 		opts.SessionID = result.SessionID
+		opts.repairKind = "schema"
 		if nativeRejected {
 			// Only explicit schema rejection permits prompt-only fallback; never retry
 			// authentication errors, failed commands, cancellation, or arbitrary failures.

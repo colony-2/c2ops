@@ -1,0 +1,68 @@
+id: codex-metrics
+version: "1"
+sequence:
+  - id: good
+    op: nix:github:colony-2/c2ops/published#codex
+    inputs:
+      prompt: "bash -lc 'true'"
+      model: gpt-5.3-codex
+      env:
+        C2OPS_FIXTURE_INPUT_TOKENS: "9007199254740993"
+  - id: bad
+    op: nix:github:colony-2/c2ops/published#codex
+    inputs:
+      prompt: |
+        bash -lc 'printf failure > "{{ context.environment.op.outbox }}/failure-only.txt"'
+      model: gpt-5.3-codex
+      output:
+        schema: {type: object, required: [missing]}
+        max_repair_attempts: 0
+      env:
+        C2OPS_FIXTURE_INPUT_TOKENS: "7"
+    catch:
+      - when: "true"
+        continue:
+          outputs:
+            caught: true
+  - id: omitted
+    op: nix:github:colony-2/c2ops/published#codex
+    inputs:
+      prompt: "bash -lc 'true'"
+      model: gpt-5.3-codex
+      env:
+        C2OPS_FIXTURE_INPUT_TOKENS: "0"
+  - id: first_sizes
+    op: ./fixture-size-metrics
+    inputs:
+      output: {}
+      metrics:
+        version: 1
+        mutations:
+          - <<: &archive_size
+              name: release_pack_archive_size_bytes
+              kind: histogram
+              number_type: int64
+              unit: By
+              op: merge
+              labels: {goos: linux, goarch: amd64}
+              bounds: [1048576, 4194304, 16777216, 67108864, 134217728]
+            delta: {count: 3, sum: 3145728, min: 1048575, max: 1048577, bucket_counts: [2, 1, 0, 0, 0, 0]}
+  - id: second_sizes
+    op: ./fixture-size-metrics
+    inputs:
+      output: {}
+      metrics:
+        version: 1
+        mutations:
+          - <<: *archive_size
+            delta: {count: 2, sum: 268435457, min: 134217728, max: 134217729, bucket_counts: [0, 0, 0, 0, 1, 1]}
+outputs:
+  status: '${{ sequence.good.outputs.status }}'
+  session: '${{ sequence.good.outputs.session }}'
+  caught: '${{ sequence.bad.outputs.caught }}'
+  failed_session: '${{ sequence.bad.outputs.?session.orValue(null) }}'
+  failed_artifacts: '${{ sequence.bad.?artifacts.orValue({}) }}'
+  success_metrics: '${{ sequence.good.metrics }}'
+  caught_metrics: '${{ sequence.bad.metrics }}'
+  omitted_metrics: '${{ sequence.omitted.metrics }}'
+  job_metrics: '${{ context.metrics }}'

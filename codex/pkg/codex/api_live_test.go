@@ -123,7 +123,8 @@ func TestExternalAPIRunAndResumeSkillWithRepair(t *testing.T) {
 	defer secondAPI.Close()
 	second := testExecuteOptions(t)
 	createLocalSkill(t, second.WorktreeRoot, "proxy-smoke")
-	skillOutput, err := RunSkill(context.Background(), SkillRunInput{
+	metricCtx, report := WithTaskMetrics(context.Background(), "skill.run")
+	skillOutput, err := RunSkill(metricCtx, SkillRunInput{
 		Skill: "proxy-smoke", Session: hydrateSession(t, store, ref),
 		Prompt: "Recall the remembered fact and write proxy-result.json.", Model: "gpt-5.4", ReasoningEffort: "high",
 		Instructions: "ignored-continuation-guidance",
@@ -142,6 +143,19 @@ func TestExternalAPIRunAndResumeSkillWithRepair(t *testing.T) {
 	require.NotNil(t, skillOutput.Session)
 	require.True(t, skillOutput.OutputSchemaValid)
 	require.Equal(t, 1, skillOutput.OutputRepairAttempts)
+	assertMeteredTokenValues(t, report(), map[string]int64{"input": 7, "cached_input": 5, "output": 10, "reasoning_output": 5})
+	var activities = map[string]int64{}
+	for _, mutation := range report().Mutations {
+		switch mutation.Name {
+		case "codex_repair_attempts_total":
+			activities[mutation.Labels["repair_kind"]] += mutation.Value
+		case "codex_tool_completions_total":
+			activities[mutation.Labels["tool_kind"]+":"+mutation.Labels["result"]] += mutation.Value
+		case "codex_validations_total":
+			activities[mutation.Labels["check"]+":"+mutation.Labels["result"]] += mutation.Value
+		}
+	}
+	require.Equal(t, map[string]int64{"artifact": 1, "command_execution:completed": 1, "skill_artifact:failed": 1, "skill_artifact:passed": 1}, activities)
 	transcript, err := os.ReadFile(filepath.Join(second.ArtifactOutbox, "stdout.jsonl"))
 	require.NoError(t, err)
 	require.Contains(t, string(transcript), "output needs repair")

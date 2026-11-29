@@ -423,6 +423,8 @@ func writeSSE(t *testing.T, w http.ResponseWriter, event string, payload map[str
 }
 
 func responseEnvelope(id string, status string, output []any) map[string]any {
+	sequence := 0
+	_, _ = fmt.Sscanf(id, "resp_%d", &sequence)
 	return map[string]any{
 		"id":                   id,
 		"object":               "response",
@@ -450,12 +452,15 @@ func responseEnvelope(id string, status string, output []any) map[string]any {
 		"top_p":       1.0,
 		"truncation":  "disabled",
 		"usage": map[string]any{
-			"input_tokens":  1,
-			"output_tokens": 1,
-			"output_tokens_details": map[string]any{
-				"reasoning_tokens": 0,
+			"input_tokens":  sequence + 1,
+			"input_tokens_details": map[string]any{
+				"cached_tokens": sequence,
 			},
-			"total_tokens": 2,
+			"output_tokens": 2 * sequence,
+			"output_tokens_details": map[string]any{
+				"reasoning_tokens": sequence,
+			},
+			"total_tokens": 3*sequence + 1,
 		},
 		"metadata": map[string]any{},
 	}

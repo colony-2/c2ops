@@ -60,6 +60,7 @@ func build(ctx context.Context, r Request) (Output, error) { return buildWith(ct
 // run is injectable only within Go tests; the executable has no compiler/path or
 // source policy bypass. Actual builds always use command.
 func buildWith(ctx context.Context, r Request, run runner) (result Output, err error) {
+	metrics, _ := ctx.Value(buildMetricsKey{}).(*buildMetrics)
 	r, err = roots(r)
 	if err != nil {
 		return result, err
@@ -137,7 +138,14 @@ func buildWith(ctx context.Context, r Request, run runner) (result Output, err e
 	}
 	effective := append(append([]string{}, flags...), "-ldflags="+strings.Join(linker, " "))
 	result = Output{Intent: r.Intent, Files: []File{}, Provenance: Provenance{SchemaVersion: 1}}
+	var activeTarget *Target
+	defer func() {
+		if activeTarget != nil {
+			metrics.target(*activeTarget, "failed")
+		}
+	}()
 	for _, t := range r.Targets {
+		activeTarget = &t
 		name := "go-build/binaries/" + t.GOOS + "_" + t.GOARCH + "/" + r.Intent.BinaryName
 		dest := filepath.Join(stage, strings.TrimPrefix(name, "go-build/"))
 		if err = os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
@@ -170,6 +178,8 @@ func buildWith(ctx context.Context, r Request, run runner) (result Output, err e
 			return Output{}, fmt.Errorf("cannot hash binary")
 		}
 		result.Files = append(result.Files, descriptor(r.Intent, name, "binary", b, t))
+		metrics.target(t, "passed")
+		activeTarget = nil
 	}
 	if err = p.verify(); err != nil {
 		return Output{}, err
@@ -203,6 +213,11 @@ func buildWith(ctx context.Context, r Request, run runner) (result Output, err e
 	}
 	if err = os.Rename(stage, final); err != nil {
 		return Output{}, fmt.Errorf("cannot commit complete output directory")
+	}
+	for _, file := range result.Files {
+		if file.Kind == "binary" {
+			metrics.size(file)
+		}
 	}
 	return result, nil
 }

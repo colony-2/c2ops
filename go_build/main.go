@@ -39,11 +39,20 @@ func run(ctx context.Context, in io.Reader, out io.Writer) error {
 	if err := req.validate(); err != nil {
 		return err
 	}
-	output, err := build(ctx, req)
+	metrics := new(buildMetrics)
+	output, err := build(context.WithValue(ctx, buildMetricsKey{}, metrics), req)
+	envelope := map[string]any{"output": output}
+	if len(metrics.Mutations) > 0 {
+		envelope["metrics"] = metrics
+	}
 	if err != nil {
+		if len(metrics.Mutations) > 0 {
+			envelope["output"] = nil
+			_ = json.NewEncoder(out).Encode(envelope)
+		}
 		return err
 	}
-	return json.NewEncoder(out).Encode(map[string]any{"output": output})
+	return json.NewEncoder(out).Encode(envelope)
 }
 
 func strictJSON(data []byte, dst any) error {

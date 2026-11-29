@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	extensioncmd.Main(func(ctx context.Context, input codex.SkillRunInput) (extensioncmd.Result[codex.SkillRunOutput], error) {
+	extensioncmd.MainMetered("skill.run", func(ctx context.Context, input codex.SkillRunInput) (extensioncmd.Result[codex.SkillRunOutput], error) {
 		output, err := codex.RunSkill(ctx, input)
 		if err != nil {
 			return extensioncmd.Result[codex.SkillRunOutput]{Output: output}, fmt.Errorf("codex.run_skill: %w", err)

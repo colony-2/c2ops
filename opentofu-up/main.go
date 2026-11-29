@@ -29,6 +29,7 @@ type Output struct {
 type Envelope struct {
 	Output  Output                 `json:"output"`
 	Objects map[string]objectDraft `json:"objects,omitempty"`
+	Metrics *metricReport          `json:"metrics,omitempty"`
 }
 type dependencies struct {
 	run    runner
@@ -134,7 +135,23 @@ func execute(parent context.Context, i Input, d dependencies) (env Envelope, err
 		fail("preflight", "preflight", version)
 		return env, nil
 	}
-	stage := func(name string, ceiling time.Duration, args ...string) bool {
+	stage := func(name string, ceiling time.Duration, args ...string) (ok bool) {
+		if name == "plan" || name == "apply" {
+			defer func() {
+				result := "failed"
+				if ok {
+					switch {
+					case name == "apply":
+						result = "applied"
+					case *env.Output.Changes:
+						result = "changed"
+					default:
+						result = "no_changes"
+					}
+				}
+				env.addMetric("opentofu_up_stages_total", map[string]string{"mode": i.Mode, "stage": name, "result": result})
+			}()
+		}
 		if ctx.Err() != nil {
 			fail(name, "cancelled", runResult{Err: ctx.Err()})
 			return false
@@ -213,12 +230,16 @@ func execute(parent context.Context, i Input, d dependencies) (env Envelope, err
 			recoveryCtx, stop := context.WithDeadline(context.Background(), shutdown.begin())
 			draft, e := emergency(recoveryCtx, s, out, i.recipients, i, "apply")
 			stop()
+			recoveryResult := "no_draft"
 			if e != nil {
+				recoveryResult = "failed"
 				failure(&env.Output, "recovery", "recovery", runResult{})
 			} else if draft != nil {
+				recoveryResult = "sealed"
 				env.Output.Recovery = map[string]string{"$object": "recovery"}
 				env.Objects = map[string]objectDraft{"recovery": *draft}
 			}
+			env.addMetric("opentofu_up_recovery_total", map[string]string{"result": recoveryResult})
 			return env, nil
 		}
 	}

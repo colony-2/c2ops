@@ -64,7 +64,13 @@ func executeOnce(ctx context.Context, opts Options) (Result, string, string, str
 	collector := newOutputCollector(stdoutFile, io.MultiWriter(stderrFile, os.Stderr))
 	progress(ctx, "exec.start", map[string]any{"stdout_path": stdoutPath, "stderr_path": stderrPath, "idle_timeout": activeOpts.IdleTimeout.String()})
 
-	runErr := runCodexExec(ctx, activeOpts, requestedAPI, schemaPath, collector)
+	started := false
+	runErr := runCodexExec(ctx, activeOpts, requestedAPI, schemaPath, collector, func() {
+		started = true
+		if activeOpts.repairKind != "" {
+			metricsFrom(ctx).add("codex_repair_attempts_total", "", map[string]string{"repair_kind": activeOpts.repairKind}, 1)
+		}
+	})
 	exitCode := 0
 	if runErr != nil {
 		var exitErr *exec.ExitError
@@ -96,6 +102,9 @@ func executeOnce(ctx context.Context, opts Options) (Result, string, string, str
 	parseRes, parseErr := parseJSONL(stdoutPath)
 	result := parseRes.Result
 	result.ExitCode = &exitCode
+	if started {
+		metricsFrom(ctx).observeLaunch(activeOpts, result.Events, runErr == nil && parseErr == nil && ctx.Err() == nil && result.Status == StatusCompleted)
+	}
 
 	if runErr != nil {
 		result.Status = StatusError
@@ -120,7 +129,7 @@ func executeOnce(ctx context.Context, opts Options) (Result, string, string, str
 	return result, stdoutPath, stderrPath, artifactDir, parseErr
 }
 
-func runCodexExec(ctx context.Context, opts Options, requestedAPI *APIConfig, schemaPath string, collector *outputCollector) error {
+func runCodexExec(ctx context.Context, opts Options, requestedAPI *APIConfig, schemaPath string, collector *outputCollector, afterStart func()) error {
 	if err := prepareDirectCodexHome(opts); err != nil {
 		return fmt.Errorf("prepare codex home: %w", err)
 	}
@@ -141,10 +150,10 @@ func runCodexExec(ctx context.Context, opts Options, requestedAPI *APIConfig, sc
 	cmd.Stdin = nullStdin
 	cmd.Stdout = collector.stdoutWriter()
 	cmd.Stderr = collector.stderrWriter()
-	return runCommandWithWatchdog(ctx, cmd, opts.IdleTimeout, collector)
+	return runCommandWithWatchdog(ctx, cmd, opts.IdleTimeout, collector, afterStart)
 }
 
-func runCommandWithWatchdog(ctx context.Context, cmd *exec.Cmd, idleTimeout time.Duration, collector *outputCollector) error {
+func runCommandWithWatchdog(ctx context.Context, cmd *exec.Cmd, idleTimeout time.Duration, collector *outputCollector, afterStart ...func()) error {
 	// A descendant can inherit stdout/stderr after the CLI exits. Bound Go's
 	// pipe-copy wait even if that descendant escapes the process group.
 	cmd.WaitDelay = 2 * time.Second
@@ -157,6 +166,9 @@ func runCommandWithWatchdog(ctx context.Context, cmd *exec.Cmd, idleTimeout time
 
 	if err := cmd.Start(); err != nil {
 		return err
+	}
+	for _, callback := range afterStart {
+		callback()
 	}
 	progress(ctx, "exec.running", map[string]any{"pid": cmd.Process.Pid})
 	started := time.Now()

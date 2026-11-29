@@ -226,7 +226,7 @@ sequence:
       VERIFY_TARGET: ${{ inputs.target_directory }}
       VERIFY_CANDIDATE: ${{ inputs.candidate }}
       VERIFY_BASE: ${{ inputs.base }}
-    run: python3 "$VERIFY_ROOT/scripts/verify.py" check litellm
+    run: C2OPS_VERIFY_METRICS=1 python3 "$VERIFY_ROOT/scripts/verify.py" check litellm
 # Builds locally and consumes installed bytes in this same task.
 - id: pydantic
   op: command_execution
@@ -299,7 +299,7 @@ sequence:
       VERIFY_TARGET: ${{ inputs.target_directory }}
       VERIFY_CANDIDATE: ${{ inputs.candidate }}
       VERIFY_BASE: ${{ inputs.base }}
-    run: python3 "$VERIFY_ROOT/scripts/verify.py" check codex
+    run: C2OPS_VERIFY_METRICS=1 python3 "$VERIFY_ROOT/scripts/verify.py" check codex
 - id: nix_metadata
   op: command_execution
   const: true

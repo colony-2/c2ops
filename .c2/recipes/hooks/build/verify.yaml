@@ -28,21 +28,21 @@ sequence:
 - id: mac
   op: recipe.await_result
   const: true
-  workspace: {cell: '${{ context.workflow.cell }}', initial: empty}
+  workspace: {cell: '${{ context.workflow.cell }}', repo: github.com/colony-2/c2ops, initial: empty}
   inputs:
     target: {job: "${{ json_parse(sequence.launch.outputs.stdout)['aarch64-darwin'] }}"}
     wait: {'on': job, condition: success}
 - id: amd
   op: recipe.await_result
   const: true
-  workspace: {cell: '${{ context.workflow.cell }}', initial: empty}
+  workspace: {cell: '${{ context.workflow.cell }}', repo: github.com/colony-2/c2ops, initial: empty}
   inputs:
     target: {job: "${{ json_parse(sequence.launch.outputs.stdout)['x86_64-linux'] }}"}
     wait: {'on': job, condition: success}
 - id: arm
   op: recipe.await_result
   const: true
-  workspace: {cell: '${{ context.workflow.cell }}', initial: empty}
+  workspace: {cell: '${{ context.workflow.cell }}', repo: github.com/colony-2/c2ops, initial: empty}
   inputs:
     target: {job: "${{ json_parse(sequence.launch.outputs.stdout)['aarch64-linux'] }}"}
     wait: {'on': job, condition: success}

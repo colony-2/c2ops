@@ -183,6 +183,7 @@ func TestK01K02K04K05Archives(t *testing.T) {
 	r := fixture(t)
 	b := success(t, r)
 	files := resultFiles(t, b)
+	assertArchiveMetrics(t, b, files)
 	if len(files) != 5 {
 		t.Fatal(files)
 	}
@@ -262,6 +263,60 @@ func TestK01K02K04K05Archives(t *testing.T) {
 		must(t, e)
 		if !bytes.Equal(a, b) {
 			t.Fatal("archive changed")
+		}
+	}
+}
+
+func assertArchiveMetrics(t *testing.T, raw []byte, files []Object) {
+	t.Helper()
+	var env struct {
+		Metrics struct {
+			Version   int `json:"version"`
+			Mutations []struct {
+				Name, Kind, Unit, Op string
+				NumberType           string `json:"number_type"`
+				Labels               map[string]string
+				Bounds               []int64
+				Value                json.RawMessage
+				Delta                struct {
+					Count, Sum, Min, Max int64
+					BucketCounts         [6]int64 `json:"bucket_counts"`
+				}
+			}
+		}
+	}
+	must(t, json.Unmarshal(raw, &env))
+	archives := map[Target]int64{}
+	for _, file := range files {
+		if str(file, "kind") == "archive" {
+			size, _ := number(file, "size")
+			archives[Target{str(file, "goos"), str(file, "goarch")}] = size
+		}
+	}
+	if env.Metrics.Version != 1 || len(env.Metrics.Mutations) != len(archives) {
+		t.Fatalf("unexpected metrics: %+v", env.Metrics)
+	}
+	bounds := []int64{1048576, 4194304, 16777216, 67108864, 134217728}
+	for _, metric := range env.Metrics.Mutations {
+		target := Target{metric.Labels["goos"], metric.Labels["goarch"]}
+		size, exists := archives[target]
+		delete(archives, target)
+		if !exists || len(metric.Labels) != 2 || metric.Name != "release_pack_archive_size_bytes" || metric.Kind != "histogram" || metric.Unit != "By" || metric.NumberType != "int64" || metric.Op != "merge" || len(metric.Value) != 0 || len(metric.Bounds) != len(bounds) {
+			t.Fatalf("bad metric: %+v", metric)
+		}
+		var counts [6]int64
+		bucket := 0
+		for index, bound := range bounds {
+			if metric.Bounds[index] != bound {
+				t.Fatalf("bad bounds: %v", metric.Bounds)
+			}
+			if size > bound {
+				bucket++
+			}
+		}
+		counts[bucket] = 1
+		if metric.Delta.Count != 1 || metric.Delta.Sum != size || metric.Delta.Min != size || metric.Delta.Max != size || metric.Delta.BucketCounts != counts {
+			t.Fatalf("bad population for %s/%s: %+v", target.GOOS, target.GOARCH, metric.Delta)
 		}
 	}
 }

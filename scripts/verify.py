@@ -137,7 +137,9 @@ def execute(name, checks, race):
                         f'path:.#checks.{native_system()}.npm-fixtures'])
     elif name == 'gha':
         checks.go('gha', ['-race', './...'] if race else None)
-    elif name in ('llm', 'llm2', 'gha-many', 'rule-gate', 'aider', 'litellm'):
+    elif name == 'litellm':
+        checks.go('litellm', ['-v', './...'])
+    elif name in ('llm', 'llm2', 'gha-many', 'rule-gate', 'aider'):
         checks.go('rule_gate' if name == 'rule-gate' else name)
     elif name == 'release-pack':
         # Include authenticated-tree and isolated-index regression cases.
@@ -231,7 +233,7 @@ def execute(name, checks, race):
                            '--max-jobs', '1', '--cores', '2', *packages, flake + '#codex-cli']):
             return
         checks.run(['python3', '../scripts/with-codex.py', '--', 'go', 'test', '-mod=readonly',
-                    '-count=1', '-timeout=8m', './...'], 'codex')
+                    '-count=1', '-timeout=8m', '-v', './...'], 'codex')
     elif name == 'jev':
         checks.run(['uv', 'run', '--with', 'typesafe-sdk==0.7.4', '--with', 'httpx2==2.9.1',
                     '--with', 'jsonschema==4.26.0', 'python', '-m', 'unittest', '-v', 'test_main.py'], 'jev')

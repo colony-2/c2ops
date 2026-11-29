@@ -23,11 +23,13 @@ type ArtifactRef struct {
 type Result[O any] struct {
 	Output       O
 	ArtifactRefs map[string]ArtifactRef
+	Metrics      *MetricReport
 }
 
-type envelope[O any] struct {
-	Output       O                      `json:"output,omitempty"`
+type envelope struct {
+	Output       any                    `json:"output"`
 	ArtifactRefs map[string]ArtifactRef `json:"artifact_refs,omitempty"`
+	Metrics      *MetricReport          `json:"metrics,omitempty"`
 }
 
 func Main[I any, O any](run func(context.Context, I) (Result[O], error)) {
@@ -42,12 +44,16 @@ func Run[I any, O any](run func(context.Context, I) (Result[O], error)) int {
 	}
 
 	result, err := run(context.Background(), input)
-	env := envelope[O]{
+	env := envelope{
 		Output:       result.Output,
 		ArtifactRefs: result.ArtifactRefs,
+		Metrics:      result.Metrics,
 	}
 	if err != nil {
-		if hasEnvelopeData(env) {
+		if hasEnvelopeData(env) || env.Metrics != nil {
+			if !hasEnvelopeData(env) {
+				env.Output = nil
+			}
 			if encodeErr := json.NewEncoder(os.Stdout).Encode(env); encodeErr != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "encode output: %v\n", encodeErr)
 				return 1
@@ -74,7 +80,7 @@ func decodeInput[I any](r io.Reader) (I, error) {
 	return input, nil
 }
 
-func hasEnvelopeData[O any](env envelope[O]) bool {
+func hasEnvelopeData(env envelope) bool {
 	if len(env.ArtifactRefs) > 0 {
 		return true
 	}

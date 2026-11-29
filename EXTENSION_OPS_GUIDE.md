@@ -85,3 +85,29 @@ object `ref` values as opaque JSON.
 For execution issues with older c2j versions, see
 [Codex troubleshooting](./codex/TROUBLESHOOTING.md). Those historical runtime
 limitations are not the current Nix package contract.
+## Extension task metrics
+
+On a c2j runtime with extension metrics support, use `context.metrics.series`
+or `sequence.<id>.metrics.series` in recipes, or inspect a job with
+`c2j job metrics JOB --name llm_tokens_total --json`. Missing series mean no
+verified measurement, not zero. Metrics are separate from op outputs.
+
+`codex` and `skill.run` report verified task-local token deltas for Codex CLI
+`0.161.0` and keep cumulative usage in their business output. They omit the
+first launch from an imported session, then meter subsequent launches when
+the same private session supplies a verified baseline. Cached input and
+reasoning output are breakdowns, not additional tokens to add to input and
+output. These ops also count started repairs, executed validation checks, and
+native command completions. Cache writes, file changes, MCP calls, collaboration
+calls, and web searches are not metered until their pinned-runtime behavior is
+verified. `litellm` meters only explicit upstream input and output counts on its
+verified `1.102.1` OpenAI SDK Chat Completions path; counts estimated by other
+adapters do not enter the metrics. Both producers limit metric model labels to
+recognized model IDs; unrecognized values fall back to a recognized configured
+model or `unknown` without changing the business output.
+
+`rule_gate` counts evaluated rules by type and outcome. `go.build` counts
+attempted targets and samples finalized binary sizes. `release.pack` samples
+finalized archive sizes. `opentofu-up` counts plan, apply, and emergency
+recovery separately. Size distributions use the same inclusive byte bounds
+on every worker: 1, 4, 16, 64, and 128 MiB, plus an overflow bucket.
