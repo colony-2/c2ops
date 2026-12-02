@@ -99,7 +99,7 @@ in {
         --module ${package}/libexec/main.py --launcher ${package}/bin/pydantic
     ''}
     ${lib.optionalString (name == "aider") ''
-      HOME=$(mktemp -d) timeout 30 ${lib.getExe packages.aider-cli} --version
+      HOME=$(mktemp -d) PYTHONDONTWRITEBYTECODE=1 timeout 30 ${lib.getExe packages.aider-cli} --version
     ''}
     ${lib.optionalString (builtins.elem name [ "codex" "skill-run" ]) ''
       HOME=$(mktemp -d) timeout 30 ${lib.getExe packages.codex-cli} --version
