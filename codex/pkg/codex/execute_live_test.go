@@ -194,6 +194,7 @@ stream_idle_timeout_ms = 1000
 
 type mockCodexTurn struct {
 	SchemaRejection bool
+	FailureStatus   int
 	Command         string
 	Summary         string
 }
@@ -241,12 +242,22 @@ func (api *mockCodexAPI) handleResponses(w http.ResponseWriter, r *http.Request)
 	api.requests = append(api.requests, request)
 	api.headers = append(api.headers, r.Header.Clone())
 	if idx >= len(api.turns) {
+		if len(api.turns) > 0 && api.turns[len(api.turns)-1].FailureStatus != 0 {
+			tail := api.turns[len(api.turns)-1]
+			api.mu.Unlock()
+			http.Error(w, "temporary fixture failure", tail.FailureStatus)
+			return
+		}
 		api.mu.Unlock()
 		http.Error(w, fmt.Sprintf("unexpected Codex API request %d", idx+1), http.StatusInternalServerError)
 		return
 	}
 	turn := api.turns[idx]
 	api.mu.Unlock()
+	if turn.FailureStatus != 0 {
+		http.Error(w, "temporary fixture failure", turn.FailureStatus)
+		return
+	}
 
 	if turn.SchemaRejection {
 		w.Header().Set("Content-Type", "application/json")

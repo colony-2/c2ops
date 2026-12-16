@@ -58,7 +58,7 @@ func TestGoManifestsRunPrebuiltOps(t *testing.T) {
 			command := exec.CommandContext(ctx, filepath.Join(env.Path, manifest.Command[0]), manifest.Command[1:]...)
 			command.Dir = t.TempDir()
 			command.Env = []string{"HOME=" + t.TempDir(), "PATH=" + env.Path + string(os.PathListSeparator) + poison,
-				"C2J_OBJECT_OUTBOX=" + t.TempDir()}
+				"C2J_OBJECT_OUTBOX=" + t.TempDir(), "C2J_CURRENT_JOB_ID=codex-manifest-fixture"}
 			var stdout, stderr bytes.Buffer
 			command.Stdout, command.Stderr = &stdout, &stderr
 			input := "{}"
@@ -91,7 +91,11 @@ func TestGoManifestsRunPrebuiltOps(t *testing.T) {
 				require.ErrorAs(t, err, &exit, stderr.String())
 				require.Equal(t, 1, exit.ExitCode(), stderr.String())
 				require.NotEmpty(t, stderr.String())
-				if name == "codex" || name == "skill-run" {
+				if name == "codex" {
+					require.Empty(t, stdout.String())
+					require.Contains(t, stderr.String(), "[codex_checkpoint]")
+				}
+				if name == "skill-run" {
 					require.Contains(t, stderr.String(), `"phase":"version.ready"`)
 					require.Contains(t, stderr.String(), "restore session: invalid or unsupported session metadata")
 				}

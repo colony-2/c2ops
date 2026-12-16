@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -53,8 +54,10 @@ type ExecOpOutput struct {
 	ErrorMessage    string                      `json:"errorMessage,omitempty"`
 	SkillsInstalled []string                    `json:"skills_installed,omitempty"`
 	// Workflow is populated only when an explicit status artifact is requested.
-	Workflow *ExecOutcome `json:"workflow,omitempty"`
-	Outcome  ExecOutcome  `json:"-"`
+	Workflow  *ExecOutcome `json:"workflow,omitempty"`
+	Outcome   ExecOutcome  `json:"-"`
+	failure   providerFailure
+	uncertain bool
 }
 
 type StatusContractRef struct {
@@ -111,29 +114,174 @@ var executeLibrary = Execute
 func Run(actx context.Context, input ExecOpInput) (result ExecOpOutput, retErr error) {
 	paths, err := normalizeExecRunPaths(input)
 	if err != nil {
+		return ExecOpOutput{}, writeExecFailure(actx, err, "", retryResume{}, result, "")
+	}
+	resume, err := readRetryResume()
+	checkpointName := ""
+	defer func() {
+		if retErr != nil {
+			retErr = writeExecFailure(actx, retErr, paths.Outbox, resume, result, checkpointName)
+		}
+	}()
+	if err != nil {
 		return ExecOpOutput{}, err
+	}
+	actx = context.WithValue(actx, retryKey{}, resume)
+	if err := checkRetryAdmission(actx); err != nil {
+		return ExecOpOutput{}, err
+	}
+	var marker retryMarker
+	if resume.Mode == "persist" {
+		input.Session, marker, err = restoreRetry(paths.Outbox, resume.CheckpointID)
+		if err != nil {
+			return ExecOpOutput{}, withCause(failureAt("codex_checkpoint", "retry_restore"), err)
+		}
+		checkpointName = filepath.ToSlash(filepath.Join(retryDir, retryMarkerName))
+		input.Prompt = continuePrompt
+		input.PromptPrefixFile = nil
+	} else {
+		if requireManagedRetention(actx) && input.Session != nil && !canRetainFailedArtifacts() {
+			return ExecOpOutput{}, failureAt("provider_retry_unsupported", "setup")
+		}
+		if _, err := os.Lstat(filepath.Join(paths.Outbox, retryDir)); !os.IsNotExist(err) {
+			return ExecOpOutput{}, failureAt("codex_retry_state", "retry_admission")
+		}
 	}
 	if err := resolveArtifactTextInputs(&input, paths.Workdir); err != nil {
-		return ExecOpOutput{}, err
+		failure := failureAt("codex_input", "setup")
+		failure.Message = err.Error()
+		return ExecOpOutput{}, withCause(failure, err)
 	}
-	actx, closeProgress, err := withProgress(actx, paths.Outbox)
+	actx, closeProgress, err := withProgressMode(actx, paths.Outbox, true)
 	if err != nil {
 		return ExecOpOutput{}, err
 	}
 	defer closeProgress()
 	defer func() { progress(actx, "invocation.end", map[string]any{"failed": retErr != nil}) }()
-	state, err := prepareSession(actx, input.Session, paths, input.Env)
+	startup, endStartup := context.WithTimeout(actx, providerStartupTimeout)
+	state, err := prepareSession(startup, input.Session, paths, input.Env)
+	startupErr := startup.Err()
+	endStartup()
 	if err != nil {
+		if errors.Is(startupErr, context.DeadlineExceeded) && actx.Err() == nil {
+			return ExecOpOutput{}, withCause(failureAt("codex_startup_timeout", "startup"), err)
+		}
 		return ExecOpOutput{}, err
 	}
 	defer state.close()
+	state.ctx, state.retryMarker, state.logsWritten = actx, marker, resume.Mode == "persist"
+	baseline, err := snapshotRollout(state.home, state.id)
+	if err != nil {
+		return ExecOpOutput{}, withCause(failureAt("codex_checkpoint", "setup"), err)
+	}
 	input.execution = state
 	output, err := runCodexActivity(actx, input)
 	if err != nil {
+		if output.failure.retry {
+			failedAt := time.Now()
+			id, retryErr := safeRetryCheckpoint(actx, state, paths.Outbox, resume, baseline, output)
+			checkpointName = ""
+			if id != "" {
+				checkpointName = filepath.ToSlash(filepath.Join(retryDir, retryMarkerName))
+			}
+			if retryErr == nil {
+				var control *RetryControl
+				control, retryErr = makeRetryControl(actx, output.failure, resume, id, failedAt)
+				if retryErr == nil {
+					return output, control
+				}
+			}
+			var failure *execFailure
+			if errors.As(retryErr, &failure) {
+				failure.Status = output.failure.status
+				failure.ProviderCode = output.failure.code
+				if cause := transientSummary[output.failure.code]; cause != "" {
+					failure.Message = cause + " " + failure.Message
+				}
+			}
+			return output, retryErr
+		}
 		return output, err
 	}
+	if ctxErr := actx.Err(); ctxErr != nil {
+		return output, ctxErr
+	}
 	output.Session, output.Objects, err = state.publish()
-	return output, err
+	if err != nil {
+		return output, withCause(failureAt("codex_checkpoint", "publish"), err)
+	}
+	if resume.Mode == "persist" {
+		if err := os.RemoveAll(filepath.Join(paths.Outbox, retryDir)); err != nil {
+			output.Session, output.Objects = nil, nil
+			return output, withCause(failureAt("codex_checkpoint", "publish"), err)
+		}
+		checkpointName = ""
+	}
+	return output, nil
+}
+
+func safeRetryCheckpoint(ctx context.Context, state *sessionExecution, outbox string, resume retryResume, baseline rolloutBaseline, output ExecOpOutput) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if output.uncertain || (state.id != "" && output.SessionID != state.id) {
+		return "", failureAt("codex_checkpoint", "retry_checkpoint")
+	}
+	trace, err := observeRetryTrace(output, output.SessionID)
+	if err != nil {
+		return "", withCause(failureAt("codex_checkpoint", "retry_checkpoint"), err)
+	}
+	meaningful := len(trace.items) != 0 || trace.completedTurns != 0 || output.OutputRepairAttempts > state.retryMarker.Repairs
+	if !meaningful {
+		if err := verifyNoRolloutProgress(state.home, output.SessionID, baseline, trace); err != nil {
+			return "", withCause(failureAt("codex_checkpoint", "retry_checkpoint"), err)
+		}
+		if resume.Mode == "persist" {
+			if _, _, err := restoreRetry(outbox, resume.CheckpointID); err != nil {
+				return "", withCause(failureAt("codex_checkpoint", "retry_checkpoint"), err)
+			}
+			return resume.CheckpointID, nil
+		}
+		return "", nil
+	}
+	if output.SessionID == "" {
+		return "", failureAt("codex_checkpoint", "retry_checkpoint")
+	}
+	if requireManagedRetention(ctx) && !canRetainFailedArtifacts() {
+		return "", failureAt("provider_retry_unsupported", "retry_checkpoint")
+	}
+	id, err := stageRetry(state, outbox, output.SessionID, baseline, output, trace)
+	if err != nil {
+		return "", withCause(failureAt("codex_checkpoint", "retry_checkpoint"), err)
+	}
+	return id, nil
+}
+
+func verifyNoRolloutProgress(home, thread string, baseline rolloutBaseline, trace retryTrace) error {
+	if thread != "" {
+		_, err := proveProgress(home, thread, baseline, trace)
+		if err == nil || baseline.path != "" {
+			return err
+		}
+	}
+	for _, name := range []string{"sessions", "archived_sessions"} {
+		root := filepath.Join(home, name)
+		if _, err := os.Lstat(root); os.IsNotExist(err) {
+			continue
+		}
+		if err := filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !entry.IsDir() {
+				return fmt.Errorf("cannot establish that the initial rollout is empty")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runCodexActivity(actx context.Context, input ExecOpInput) (ExecOpOutput, error) {
@@ -196,11 +344,15 @@ func runCodexActivityPrepared(
 		return ExecOpOutput{}, err
 	}
 	promptForExec := renderSkillPrompt(composePrompt(input.promptPrefix, prompt), skillCfg)
+	if input.execution.retryMarker.Version == 1 {
+		promptForExec = continuePrompt
+	}
 	idleTimeout, err := parseDurationInput("idle_timeout", input.IdleTimeout, 0)
 	if err != nil {
 		return ExecOpOutput{}, err
 	}
 
+	providerWatch := actx.Value(retryKey{}) != nil
 	opts := Options{
 		Prompt:              promptForExec,
 		Instructions:        input.Instructions,
@@ -220,6 +372,9 @@ func runCodexActivityPrepared(
 		ArtifactInbox:       paths.Inbox,
 		ArtifactOutbox:      paths.Outbox,
 		ConfiguredSkillDirs: configuredSkillDirs,
+		providerWatch:       providerWatch,
+		retrySchemaMode:     input.execution.retryMarker.SchemaMode,
+		retryRepairs:        input.execution.retryMarker.Repairs,
 	}
 	if input.PromptPrefixFile != nil {
 		opts.schemaFallbackPrompt = renderSkillPrompt(prompt, skillCfg)
@@ -230,11 +385,11 @@ func runCodexActivityPrepared(
 	defer cleanupArtifacts(stdoutPath, stderrPath, artifactDir)
 	if input.execution.logsWritten {
 		if err := appendExecutionLogs(filepath.Join(paths.Outbox, "stdout.jsonl"), filepath.Join(paths.Outbox, "stderr.txt"), stdoutPath, stderrPath); err != nil {
-			return ExecOpOutput{}, err
+			return ExecOpOutput{}, withCause(failureAt("codex_artifacts", "execution"), err)
 		}
 	} else {
 		if err := writeOutputArtifacts(paths.Outbox, stdoutPath, stderrPath); err != nil {
-			return ExecOpOutput{}, err
+			return ExecOpOutput{}, withCause(failureAt("codex_artifacts", "execution"), err)
 		}
 		input.execution.logsWritten = true
 	}
@@ -245,6 +400,7 @@ func runCodexActivityPrepared(
 		Status:       string(result.Status), SessionID: result.SessionID,
 		ErrorMessage: result.ErrorMessage,
 		Outcome:      outcome, SkillsInstalled: copyStrings(skillsInstalled),
+		failure: result.failure, uncertain: result.uncertain,
 	}
 	if skillCfg.StatusContractPath != "" {
 		output.Workflow = &outcome
@@ -253,20 +409,50 @@ func runCodexActivityPrepared(
 	if executeErr != nil {
 		output.Status = string(StatusError)
 		output.ErrorMessage = firstNonEmpty(output.ErrorMessage, executeErr.Error())
-		return output, fmt.Errorf("codex execution error: %w", executeErr)
+		if !providerWatch {
+			return output, fmt.Errorf("codex execution error: %w", executeErr)
+		}
+		output.failure.retry = false
+		var failure *execFailure
+		if errors.As(executeErr, &failure) || actx.Err() != nil {
+			return output, executeErr
+		}
+		code := "codex_protocol"
+		if len(result.Events) == 0 && stdoutPath == "" {
+			code = "codex_input"
+		}
+		return output, withCause(failureAt(code, "execution"), executeErr)
 	}
 	if result.Status == StatusError {
 		msg := strings.TrimSpace(result.ErrorMessage)
 		if msg == "" {
 			msg = "codex reported an error"
 		}
-		return output, fmt.Errorf("codex error: %s", msg)
+		if !providerWatch {
+			return output, fmt.Errorf("codex error: %s", msg)
+		}
+		code := firstNonEmpty(result.failure.code, "codex_protocol")
+		if len(result.OutputSchemaErrors) != 0 && result.failure.code == "" {
+			code = "codex_schema"
+		}
+		if result.failure.retry {
+			code = "provider_retry_unsupported"
+		}
+		failure := failureAt(code, "execution")
+		failure.Status = result.failure.status
+		return output, withCause(failure, errors.New(msg))
 	}
 	if result.SessionID == "" {
-		return output, fmt.Errorf("Codex returned no session ID")
+		if !providerWatch {
+			return output, fmt.Errorf("Codex returned no session ID")
+		}
+		return output, failureAt("codex_protocol", "execution")
 	}
 	if input.execution.id != "" && input.execution.id != result.SessionID {
-		return output, fmt.Errorf("Codex resumed a different session")
+		if !providerWatch {
+			return output, fmt.Errorf("Codex resumed a different session")
+		}
+		return output, failureAt("codex_checkpoint", "execution")
 	}
 	input.execution.id = result.SessionID
 	return output, nil

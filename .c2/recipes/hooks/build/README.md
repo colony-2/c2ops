@@ -13,9 +13,11 @@ every release output at the exact candidate SHA. The hook exports per-system
 reports and task logs. After merge, publish returns the package manifests and
 retains the release outputs in Cachix.
 
-Result collection uses isolated empty workspaces. These name the c2ops repository
-explicitly because the runtime can know the job's cell name without having a
-repository assertion for that cell. Empty workspaces do not fetch a checkout.
+The hook uses native parallel branches scoped to the verification invocation,
+not a lookup of earlier jobs for the same revision. Resuming an invocation
+retains its completed work. On both arm64 routes the package checks and Go
+suites run in separate branches so their disk-heavy workloads remain separately
+scheduled. Reports cross branch boundaries as stored artifact references.
 
 Each named const operation independently declares its pinned tools. It copies
 candidate files (including untracked inputs, excluding `.git`) into a temporary

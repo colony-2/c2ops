@@ -144,7 +144,8 @@ class VerificationTests(unittest.TestCase):
                 selection = checks.commands[0]['argv'][checks.commands[0]['argv'].index('-run') + 1]
                 exclusion = checks.commands[0]['argv'][checks.commands[0]['argv'].index('-skip') + 1]
                 for name in ('TestArtifactTextExactComposition', 'TestArtifactPrefixSchemaRetries',
-                             'TestArtifactFileInputManifests', 'TestDecodeArtifactFileInputs'):
+                             'TestArtifactFileInputManifests', 'TestDecodeArtifactFileInputs',
+                             'TestItemTypeStreamCompatibility'):
                     self.assertRegex(name, selection)
                     self.assertNotRegex(name, exclusion)
                 self.assertRegex('TestArtifactTextNativeSessionAndRepairs', exclusion,

@@ -47,6 +47,7 @@ type sessionExecution struct {
 	outbox         string
 	runtimeVersion string
 	logsWritten    bool
+	retryMarker    retryMarker
 }
 
 // The supported CLI creates all these databases in a private sqlite_home.
@@ -73,17 +74,31 @@ func prepareSession(ctx context.Context, input *SessionInput, paths execRunPaths
 		return nil, err
 	}
 	progress(ctx, "version.check", nil)
+	if ctx.Value(retryKey{}) != nil {
+		if err := checkRetryAdmission(ctx); err != nil {
+			return nil, err
+		}
+	}
 	version, err := readCodexVersion(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("read Codex version: %w", err)
+		if ctx.Value(retryKey{}) == nil {
+			return nil, fmt.Errorf("read Codex version: %w", err)
+		}
+		return nil, withCause(failureAt("codex_cli_unavailable", "startup"), err)
 	}
 	fields := strings.Fields(string(version))
 	if len(fields) != 2 || fields[0] != "codex-cli" {
-		return nil, fmt.Errorf("cannot parse Codex version %q; require codex-cli %s or later", strings.TrimSpace(string(version)), minimumCodexVersion)
+		if ctx.Value(retryKey{}) == nil {
+			return nil, fmt.Errorf("cannot parse Codex version %q; require codex-cli %s or later", strings.TrimSpace(string(version)), minimumCodexVersion)
+		}
+		return nil, failureAt("codex_cli_unavailable", "startup")
 	}
 	runtimeVersion := fields[1]
 	if err := validateCodexVersion(runtimeVersion); err != nil {
-		return nil, err
+		if ctx.Value(retryKey{}) == nil {
+			return nil, err
+		}
+		return nil, withCause(failureAt("codex_cli_unavailable", "startup"), err)
 	}
 	progress(ctx, "version.ready", map[string]any{"version": runtimeVersion})
 	if err := os.MkdirAll(paths.Workdir, 0700); err != nil {
@@ -104,7 +119,10 @@ func prepareSession(ctx context.Context, input *SessionInput, paths execRunPaths
 	progress(ctx, "session.restore", nil)
 	if err := s.restore(input, paths.Worktree); err != nil {
 		os.RemoveAll(home)
-		return nil, fmt.Errorf("restore session: %w", err)
+		if ctx.Value(retryKey{}) == nil {
+			return nil, fmt.Errorf("restore session: %w", err)
+		}
+		return nil, withCause(failureAt("codex_checkpoint", "session_restore"), err)
 	}
 	progress(ctx, "session.ready", nil)
 	return s, nil

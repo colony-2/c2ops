@@ -25,29 +25,47 @@ def probe(packages, expected_version, run, scratch, poison):
         for outcome in ("first", "repeated"):
             # Invalid checkpoint deliberately stops after the real version
             # probe, before credentials or a provider request are needed.
+            outbox = f"{scratch}/{name}/outbox-{outcome}"
             request = {
                 "prompt": "version probe",
                 "session": {}, "workdir_path": f"{scratch}/{name}/work",
                 "worktree_path": f"{scratch}/{name}/worktree",
+                "artifact_outbox_path": outbox,
             }
             if name == "skill-run":
                 request["skill"] = "version-probe"
             result = run(
                 "env", f"PATH={poison}",
+                "C2J_CURRENT_JOB_ID=c2ops-worker-probe",
                 f"C2J_OBJECT_OUTBOX={scratch}/{name}/objects",
                 f"{store}/{manifest['command'][0]}",
                 *manifest["command"][1:], input=json.dumps(request),
             )
-            phases = [json.loads(line.split(": ", 1)[1])
-                      for line in result.stderr.splitlines()
-                      if line.startswith('codex-op: {')]
-            if (result.returncode != 1
-                    or "restore session: invalid or unsupported session metadata" not in result.stderr
-                    or not any(phase.get("phase") == "version.ready"
-                               and phase.get("version") == expected_version
-                               for phase in phases)):
+            if result.returncode != 1:
                 raise AssertionError(f"{name} ({outcome}) failed: {result.stderr}")
+            if name == "codex":
+                errors = result.stderr.splitlines()
+                if result.stdout.strip() or len(errors) != 1 or not errors[0].startswith("[codex_checkpoint] "):
+                    raise AssertionError(f"{name} ({outcome}) did not return a coded checkpoint error: {result.stderr}")
+                diagnostic = read_artifact(run, outbox, "codex-error.json")
+                failure = json.loads(diagnostic)
+                if (failure.get("code"), failure.get("stage")) != ("codex_checkpoint", "session_restore"):
+                    raise AssertionError(f"{name} ({outcome}) reported an unexpected checkpoint stage: {diagnostic}")
+            elif "restore session: invalid or unsupported session metadata" not in result.stderr:
+                raise AssertionError(f"{name} ({outcome}) failed: {result.stderr}")
+            progress = read_artifact(run, outbox, "codex-progress.jsonl")
+            phases = [json.loads(line) for line in progress.splitlines()]
+            if not any(phase.get("phase") == "version.ready" and phase.get("version") == expected_version
+                       for phase in phases) or any(phase.get("phase") == "exec.start" for phase in phases):
+                raise AssertionError(f"{name} ({outcome}) did not stop after the native version probe: {progress}")
             print(f"{name}: {outcome} invocation, native Codex {expected_version}, packaged version probe passed", flush=True)
+
+
+def read_artifact(run, outbox, name):
+    result = run("cat", f"{outbox}/{name}")
+    if result.returncode:
+        raise AssertionError(f"cannot read {outbox}/{name}: {result.stderr}")
+    return result.stdout
 
 
 def main():

@@ -28,6 +28,11 @@ type eventItem struct {
 	ItemType string `json:"item_type"`
 	Text     string `json:"text"`
 }
+
+func (item eventItem) kind() string {
+	return firstNonEmpty(item.Type, item.ItemType)
+}
+
 type parseOutcome struct{ Result }
 
 func parseJSONL(path string) (parseOutcome, error) {
@@ -100,7 +105,7 @@ func parseJSONL(path string) (parseOutcome, error) {
 				}
 				out.Items = append(out.Items, evt.Item)
 			}
-			kind := firstNonEmpty(item.Type, item.ItemType)
+			kind := item.kind()
 			if evt.Type == "item.completed" && (kind == "agent_message" || kind == "assistant_message") {
 				out.ResponseText = item.Text
 				out.Response, _ = json.Marshal(item.Text)

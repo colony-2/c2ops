@@ -61,7 +61,15 @@ func Execute(ctx context.Context, opts Options) (Result, string, string, string,
 		originalPrompt = opts.schemaFallbackPrompt
 	}
 	mode := "native"
-	for attempt := 0; ; attempt++ {
+	if opts.retrySchemaMode == "prompt" {
+		mode = "prompt"
+		opts.StructuredSchema = nil
+		opts.Prompt += "\nReturn only a JSON value matching this schema:\n" + string(schema)
+	}
+	if opts.retryRepairs > maxRepairs {
+		return Result{}, stdout, stderr, dir, failureAt("codex_checkpoint", "retry_restore")
+	}
+	for attempt := opts.retryRepairs; ; attempt++ {
 		result, attemptStdout, attemptStderr, attemptDir, runErr := executeOnce(ctx, opts)
 		events = append(events, result.Events...)
 		items = append(items, result.Items...)

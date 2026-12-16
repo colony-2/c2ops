@@ -107,49 +107,101 @@ def credential_permission_cases(root, out):
     return results
 
 
-def matrix_case(root, out):
-    """Exercise the real hook awaits with an unasserted collector cell."""
+def matrix_case(root, out, verify):
+    """Exercise new and resumed invocations with local placement and stubbed checks."""
     hook_path = '.c2/recipes/hooks/build/verify.yaml'
-    hook = (root / hook_path).read_text().replace('context.workflow.cell', '"collector"')
-    (out / 'matrix-hook.yaml').write_text(hook)
-    grant = {'jobdb': {'jobs': {'submit': True}, 'secrets': {'resolve': ['gitvend_base_token']}}}
-    caller = {'id': 'caller', 'perms': grant, 'sequence': [{
-        'id': 'hook', 'include': 'cell://' + hook_path,
-        'inputs': {'candidate': 'candidate', 'base': 'base', 'target_directory': '.'},
-    }], 'outputs': {key: '${{ sequence.hook.outputs.' + key + ' }}'
-                    for key in ('status', 'artifact_refs')}}
+    hook_files = (root / hook_path).with_suffix('').glob('*.yaml')
+    files = {str(path.relative_to(root)): os.path.relpath(path, out) for path in hook_files}
+    fixture = (root / hook_path).read_text()
+    for base in ('macos*', 'ubuntu*amd64', 'ubuntu*arm64'):
+        fixture = fixture.replace("worker_base: '" + base + "'", "worker_base: '*'")
+    (out / 'matrix-hook.yaml').write_text(fixture)
+    files[hook_path] = 'matrix-hook.yaml'
+    grant = {'jobdb': {'secrets': {'resolve': ['gitvend_base_token']}}}
+    hook = {'include': 'cell://' + hook_path,
+            'inputs': {'candidate': 'candidate', 'base': 'base', 'target_directory': 'subdir',
+                       'settings': {'kind': 'value', 'format': 'json', 'value': {
+                           'variables': {'opentofu_google': {'fixture': 'same-settings'}}}}}}
+    caller = {'id': 'caller', 'perms': grant, 'sequence': [
+        dict(hook, id='first', catch=[{'when': 'true', 'continue': {'outputs': {
+            'status': 'rejected', 'message': '${{ failure.message }}'}}}]),
+        dict(hook, id='second'),
+    ], 'outputs': {name: '${{ sequence.' + name + '.outputs }}' for name in ('first', 'second')}}
     (out / 'matrix-caller.yaml').write_text(json.dumps(caller))
     evidence = ('verification.md', 'verification.json', 'evidence.tar.gz')
-    child = {'id': 'platform-fixture', 'input_schema': {'status': {'type': 'string', 'required': True}},
-             'inputs': {'status': '${{ inputs.status }}'},
-             'sequence': [{'id': 'report', 'op': 'command_execution', 'inputs': {'run': 'exit 1'}}],
-             'outputs': {'status': '${{ inputs.status }}', 'artifact_refs': {
-                 name: '${{ sequence.report.artifacts[' + json.dumps(name) + '] }}' for name in evidence}}}
-    (out / 'matrix-child.yaml').write_text(json.dumps(child))
+
+    def mock(path, outputs=None, artifacts=None, repeat=False):
+        return {'match': {'node_path': path}, 'repeat': repeat, 'behavior': {
+            'mode': 'return', 'outputs': outputs or {}, 'artifacts': artifacts or {}}}
+
+    packages = {
+        'aarch64-darwin': 'mac_packages/verify-native-packages/packages',
+        'x86_64-linux': 'amd/verify-platform/packages/verify-native-packages/packages',
+        'aarch64-linux': 'arm_packages/verify-native-packages/packages',
+    }
+    tests = {branch: branch + ('/verify-platform/tests' if branch == 'amd' else '')
+             + '/c2ops-native-verify/' for branch in ('mac', 'amd', 'arm')}
     cases = []
     for status in ('passed', 'failed'):
-        children = [{'bind': platform, 'recipe': 'matrix-child.yaml', 'cell': 'child', 'await': 'terminal',
-                     'inputs': {'status': status if platform == 'arm' else 'passed'}}
-                    for platform in ('mac', 'amd', 'arm')]
-        launch = {'match': {'node_path': 'caller/hook/c2ops-verify/launch'}, 'behavior': {
-            'mode': 'return', 'effects': {'children': children},
-            'outputs_expr': '{"success": true, "stdout": json_encode({"aarch64-darwin": children.mac, '
-                            '"x86_64-linux": children.amd, "aarch64-linux": children.arm})}'}}
-        report = {'match': {'node_path': 'platform-fixture/report', 'cell': 'child'}, 'behavior': {
-            'mode': 'return', 'artifacts': {name: 'fixture-' + name for name in evidence}}}
+        mocks = [{'match': {'node_path': packages['aarch64-linux']}, 'behavior': {
+            'mode': 'fail', 'error': {'message': 'fixture package integrity failure'}}}]
+        checks = [
+            'outputs.first.status == "rejected" && outputs.first.message.contains("arm_packages")',
+            'outputs.second.api_version == "c2.build-hook/v1"',
+            'size(outputs.second.artifact_refs) == 9 && outputs.second.artifact_refs.all(key, '
+            'outputs.second.artifact_refs[key].kind == "stored")',
+            'repositories.root.clean && repositories.root.new_commits == 0',
+            f'size(calls) == {2 * (len(packages) + len(tests) * (len(verify.ALL_TASKS) + 1))}',
+        ]
+        for system, path in packages.items():
+            mocks.append(mock(path, {'success': True}, repeat=True))
+            checks.append(f'calls.filter(call, call.node_path == "{path}").all(call, '
+                          f'call.inputs.env.SYSTEM == "{system}" && call.inputs.env.REVISION == "candidate")')
+        for branch, path in tests.items():
+            for name in verify.ALL_TASKS:
+                mocks.append(mock(path + name.replace('-', '_').replace('.', '_'), {'stdout': 'passed'},
+                                  {name + suffix: name for suffix in ('.log', '.json')}, repeat=True))
+            mocks.append(mock(path + 'report', {'stdout': status if branch == 'arm' else 'passed'},
+                              {name: branch + '-' + name for name in evidence}, repeat=True))
+            checks.append(f'calls.filter(call, call.node_path == "{path}codex").all(call, '
+                          'call.inputs.env.VERIFY_CANDIDATE == "candidate" && '
+                          'call.inputs.env.VERIFY_BASE == "base" && call.inputs.env.VERIFY_TARGET == "subdir")')
+            checks.append(f'calls.filter(call, call.node_path == "{path}opentofu_credentials").all(call, '
+                          'call.inputs.env.VERIFY_OPENTOFU_PROFILE.contains("same-settings"))')
+        paths = [*packages.values(), *(path + 'report' for path in tests.values())]
+        for path in paths:
+            matches = f'calls.filter(call, call.node_path == "{path}")'
+            checks.append(f'size({matches}) == 2 && {matches}[0].job_id != {matches}[1].job_id')
+        for branch, system in (('mac', 'aarch64-darwin'), ('arm', 'aarch64-linux')):
+            checks.append(f'calls.filter(call, call.node_path == "{packages[system]}").all(build, '
+                          f'calls.filter(call, call.node_path == "{tests[branch]}report").all(report, '
+                          'build.job_id != report.job_id))')
+        scenario = {
+            'jobs': {'root': {'root': True}},
+            'outcomes': {'root': {'status': 'completed'}},
+            'dispatch_holds': [{'id': 'collect', 'job': 'root', 'task': {
+                'task_type': 'parallel-collect', 'attempt': 1,
+                'invocation_id': '/scope:"$job"#1/attempt:1/scope:"sequence:caller"#1/attempt:1'
+                '/scope:"sequence:first"#1/attempt:1/scope:"sequence:c2ops-verify"#1/attempt:1'
+                '/task:"parallel-collect"#1'}}],
+            'events': [{'id': 'ready', 'kind': 'dispatch', 'hold': 'collect'}],
+            'actions': [
+                {'id': 'stop', 'do': 'stop_worker', 'after_all': ['ready']},
+                {'id': 'reopen', 'do': 'reopen_runtime', 'after_all': ['stop']},
+                {'id': 'release', 'do': 'release', 'target': 'collect', 'after_all': ['reopen']},
+                {'id': 'start', 'do': 'start_worker', 'after_all': ['release']},
+            ],
+        }
         cases.append({'id': 'matrix-' + status, 'type': 'integration_case', 'inputs': {},
-                      'runtime': {'cells': {'root': {'file_sources': {hook_path: 'matrix-hook.yaml'}}, 'child': {}},
+                      'runtime': {'backend': 'sqlite', 'cells': {'root': {'file_sources': files}},
+                                  **({'controls': {'scenario': scenario}} if status == 'passed' else {}),
                                   'config': {'_c2j_hook_policy_tenant': {'version': 1, 'hooks': {
                                       hook_path: {'perms': grant, 'source_trust': {
-                                          'jobdb.jobs.submit': {'mode': 'candidate'},
                                           'jobdb.secrets.resolve': {'gitvend_base_token': {'mode': 'candidate'}},
                                       }}}}}},
-                      'mocks': {'ops': [launch] + [report] * len(children)},
-                      'assertions': [{'type': 'output_equals', 'path': 'status', 'value': status},
-                                     {'type': 'cel_true', 'expr': 'size(outputs.artifact_refs) == 9 && '
-                                      'outputs.artifact_refs.all(key, outputs.artifact_refs[key].kind == "stored")'},
-                                     {'type': 'cel_true', 'expr': 'repositories.root.clean && '
-                                      'repositories.root.new_commits == 0'}]})
+                      'mocks': {'ops': mocks},
+                      'assertions': [{'type': 'output_equals', 'path': 'second.status', 'value': status},
+                                     *({'type': 'cel_true', 'expr': check} for check in checks)]})
     suite_path = out / 'matrix.test.json'
     suite_path.write_text(json.dumps({'recipe': 'matrix-caller.yaml', 'cases': cases}))
     command = ['c2j', 'test', 'run', '--file', str(suite_path), '--out-dir', str(out / 'matrix'),
@@ -179,7 +231,7 @@ def main():
     if args.case in (None, 'credentials'):
         results.extend(credential_permission_cases(root, out))
     if args.case in (None, 'matrix'):
-        results.append(matrix_case(root, out))
+        results.append(matrix_case(root, out, verify))
     for case in (() if args.case in ('credentials', 'matrix') else (args.case,) if args.case else ('absent', 'null', 'value', 'failed', 'release-pack-failed', 'opentofu-failed')):
         mocks = []
         for name in verify.ALL_TASKS:

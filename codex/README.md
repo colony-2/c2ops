@@ -64,7 +64,15 @@ op: nix:github:colony-2/c2ops/published#codex
 
 `skills` accepts git skill source refs. The op fetches those skills and installs them into the Codex home for the invocation, so Codex can discover them and decide when to use them.
 
-`idle_timeout` is an optional Go duration string; omitted or `"0"` disables the idle watchdog. When explicitly set, no stdout/stderr activity for that duration terminates the Codex process group with a timeout error. The op has no default execution, input-read, version-check, or skill-preparation deadline; caller cancellation and recipe deadlines still apply.
+`idle_timeout` is an optional Go duration string; omitted or `"0"` disables the byte-idle watchdog. When explicitly set, no stdout/stderr activity for that duration terminates the Codex process group. Separately, `codex.exec` stops Codex after two minutes of reconnecting without meaningful progress or five minutes without startup progress. Normal tool execution is not a startup stall. There is no default run-duration limit, and caller cancellation and recipe deadlines still apply. `skill.run` keeps its existing timeout and retry behavior.
+
+### Provider failures and retries
+
+Only a runtime advertising timed EAGAIN v2 can park `codex.exec` after a temporary provider failure. The runtime schedules paced retries without holding a worker, honors a provider minimum when the CLI reports one, and may not restart Codex at or after the earlier of the enclosing deadline and six hours from the first safe retryable failure. The wrapper never switches providers or models.
+
+- An early failure with no new work or possible tool effect can retry from the original inputs. If work was done, the wrapper requires a verified session export before retrying. It checks the committed marker and export on relaunch, then asks the same thread to continue without repeating completed work.
+- If the route cannot retry, the wrapper fails with a code rather than sending an unsupported control response. A verified export on a route that retains failed-task artifacts appears under `codex-retry-checkpoint/`. It is for explicit recovery only, not a published session object. If the work cannot be verified, the wrapper fails rather than resuming an older session or replaying the original request.
+- Terminal wrapper failures produce one short coded stderr summary and no task output. If verified metrics exist, stdout carries only the metrics envelope with `output: null`. Inspect `codex-error.json`, `stdout.jsonl`, `stderr.txt`, and `codex-progress.jsonl` on the failed task when those artifacts are available.
 
 ## Initial session instructions
 
@@ -302,9 +310,9 @@ tool activity switches to schema instructions in the prompt and local validation
 this fallback also consumes a correction attempt. Authentication, process, and
 other execution failures are not retried as schema repairs.
 
-Exhaustion fails the op, leaves `response` null, and retains validation errors
-inline and the raw answer and full event stream in the stdout/stderr artifacts. A failed op does not
-publish a successor session. Repair prompts ask Codex to correct only its answer;
+Exhaustion fails the op without publishing output or a successor session. It reports
+`[codex_schema]` and retains the raw answer and event stream in the diagnostic artifacts.
+Repair prompts ask Codex to correct only its answer;
 a resumed model still has the same tool access as the original invocation.
 
 ## Execution events and questions
@@ -317,7 +325,7 @@ including intermediate updates, unknown event fields/types, and every repair
 attempt. It is not duplicated in the inline op result. `stderr.txt` and
 `codex-progress.jsonl` remain separate diagnostic artifacts. These artifacts
 are retained on execution and validation failures; failed-task artifact
-upload/visibility depends on the c2j runner. Session checkpoints are unchanged.
+upload/visibility depends on the c2j runner. Successful session objects are unchanged.
 
 `usage` remains inline. It copies the terminal event's cumulative session
 counters, which include prior resumed turns. Summing successive snapshots

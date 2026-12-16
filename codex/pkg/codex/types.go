@@ -44,6 +44,8 @@ type Result struct {
 	Status       Status `json:"status"`
 	SessionID    string `json:"sessionId"`
 	ErrorMessage string `json:"errorMessage,omitempty"`
+	failure      providerFailure
+	uncertain    bool
 }
 
 // ResponseOutputSpec requests validation of the model's final answer.
@@ -80,4 +82,7 @@ type Options struct {
 	schemaFallbackPrompt string
 	metricsRuntime       string
 	repairKind           string
+	providerWatch        bool
+	retrySchemaMode      string
+	retryRepairs         int
 }

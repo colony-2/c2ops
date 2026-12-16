@@ -37,8 +37,9 @@ the Codex child and cannot fix package setup before the op starts.
 
 Both ops write an `exec.config` record to the **`codex-progress.jsonl` output
 artifact** after preparing the private Codex home and before starting the CLI.
-It remains in the outbox when the CLI returns 401 or the op fails; it is also
-copied to parent stderr. Artifact upload/visibility on failed tasks is controlled
+It remains in the outbox when the CLI returns 401 or the op fails. `codex.exec`
+keeps progress out of parent stderr so the coded failure stays visible.
+Artifact upload/visibility on failed tasks is controlled
 by the c2j runner. Inspect the local outbox if the failed task's artifacts are not
 available through your UI.
 
@@ -123,8 +124,8 @@ tail -f /actual/invocation/outbox/codex-progress.jsonl
 ```
 
 c2j v0.0.61 buffers extension stdout/stderr until execution finishes, so a quiet
-worker log does not establish that the process is inactive. Progress is also
-copied to stderr, but the outbox file is the live source. Uploaded artifacts may
+worker log does not establish that the process is inactive. The outbox progress
+file is the live source. Uploaded artifacts may
 only appear after completion. For Shai, map the container path to its mounted
 host invocation directory.
 
@@ -133,7 +134,7 @@ host invocation directory.
 | No progress file | The wrapper may not have started, may be waiting for stdin, or may have rejected input/paths. Check startup and process stderr. |
 | `waiting for JSON input on stdin` on stderr | Runner must deliver a complete JSON object. Input waits until delivery or caller cancellation. |
 | `invocation.start` | Input decoded and paths normalized; check session configuration errors. |
-| `version.check` | `codex --version` has no wrapper-imposed deadline. Check the executable in the actual environment; caller cancellation still applies. |
+| `version.check` | Check that the executable runs in the worker environment. `codex.exec` bounds this probe to five minutes; caller cancellation also applies. |
 | `session.restore` | A supplied checkpoint is being checked/copied and SQLite paths relocated. Check filesystem availability and checkpoint size. |
 | `skills.prepare` | Git skill sources are being fetched. Check network/authentication; preparation inherits caller cancellation without adding a deadline. |
 | `exec.start` | Captures are open; includes `stdout_path`, `stderr_path`, and the configured idle timeout. Home preparation/process launch follows. |

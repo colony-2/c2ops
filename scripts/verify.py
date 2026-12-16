@@ -213,13 +213,14 @@ def execute(name, checks, race):
         for key in list(checks.env):
             if key.startswith(('C2J_CURRENT_', 'C2J_CHILD_JOB_', 'C2J_WORKSPACE_')) or key in (
                     'C2J_JOBDB', 'C2J_TENANT_ID', 'C2J_OBJECT_OUTBOX',
-                    'C2J_TEST_SUBMIT_BINARY', 'C2J_NIX_TEST_CONTAINER'):
+                    'C2J_TEST_SUBMIT_BINARY', 'C2J_NIX_TEST_CONTAINER', 'C2J_EXTENSION_EAGAIN_VERSION',
+                    'C2J_EXTENSION_EAGAIN_TIMED_VERSION', 'C2J_EXTENSION_EAGAIN_RESUME'):
                 checks.env.pop(key)
         # Direct-reference handoff/decoder and retry failures surface before packaging.
         # Native session checks need the CLI prepared for the full suite below.
-        if not checks.go('codex', ['-run', '^Test(Artifact(Text|Prefix|FileInputManifests)|DecodeArtifact|OutputSchema|NoSchema)',
-                                   '-skip', '^TestArtifactTextNativeSessionAndRepairs$',
-                                   './pkg/codex', './internal/extensioncmd', './test-fixtures']):
+        if not checks.go('codex', ['-run', '^Test(Artifact(Text|Prefix|FileInputManifests)|DecodeArtifact|OutputSchema|NoSchema|Provider|ItemTypeStreamCompatibility$)',
+                                   '-skip', '^Test(ArtifactTextNativeSessionAndRepairs|ProviderRetryNativeRollout)$',
+                                   '.', './pkg/codex', './internal/extensioncmd', './test-fixtures']):
             return
         # TestGoManifestsRunPrebuiltOps uses a cache-only preparer for every Go op.
         # This task can run on a different worker from the release package build.

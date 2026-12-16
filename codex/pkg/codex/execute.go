@@ -61,7 +61,14 @@ func executeOnce(ctx context.Context, opts Options) (Result, string, string, str
 
 	// Keep durable CLI logs while exposing progress and diagnostics to the
 	// parent runner during execution. Stdout remains the op's JSON protocol.
-	collector := newOutputCollector(stdoutFile, io.MultiWriter(stderrFile, os.Stderr))
+	var liveStderr io.Writer = io.MultiWriter(stderrFile, os.Stderr)
+	if opts.providerWatch {
+		liveStderr = stderrFile
+	}
+	collector := newOutputCollector(stdoutFile, liveStderr)
+	if opts.providerWatch {
+		collector.provider = newProviderObserver()
+	}
 	progress(ctx, "exec.start", map[string]any{"stdout_path": stdoutPath, "stderr_path": stderrPath, "idle_timeout": activeOpts.IdleTimeout.String()})
 
 	started := false
@@ -82,6 +89,9 @@ func executeOnce(ctx context.Context, opts Options) (Result, string, string, str
 	}
 	progress(ctx, "exec.finished", map[string]any{"failed": runErr != nil})
 	if sanitizeErr := sanitizeCodexHomeOutput(activeOpts); sanitizeErr != nil {
+		if collector.provider != nil {
+			collector.provider.uncertain = true
+		}
 		if runErr == nil {
 			runErr = fmt.Errorf("sanitize codex home output: %w", sanitizeErr)
 		} else {
@@ -102,8 +112,28 @@ func executeOnce(ctx context.Context, opts Options) (Result, string, string, str
 	parseRes, parseErr := parseJSONL(stdoutPath)
 	result := parseRes.Result
 	result.ExitCode = &exitCode
-	if started {
-		metricsFrom(ctx).observeLaunch(activeOpts, result.Events, runErr == nil && parseErr == nil && ctx.Err() == nil && result.Status == StatusCompleted)
+	if collector.provider != nil {
+		result.failure, result.uncertain = collector.provider.finish()
+		result.uncertain = result.uncertain || collector.captureFailed.Load()
+		var stop *watchdogStop
+		if errors.As(runErr, &stop) {
+			result.failure.code = stop.code
+			result.failure.retry = stop.code == "provider_transport"
+		} else if errors.Is(runErr, exec.ErrWaitDelay) {
+			result.failure = providerFailure{code: "codex_cleanup"}
+		} else if errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist) || errors.Is(runErr, os.ErrPermission) {
+			result.failure = providerFailure{code: "codex_cli_unavailable"}
+		}
+		if collector.captureFailed.Load() {
+			result.failure = providerFailure{code: "codex_artifacts"}
+		}
+		if runErr == nil && result.Status == StatusCompleted && !result.uncertain {
+			result.failure = providerFailure{}
+		}
+		if result.uncertain && result.Status == StatusCompleted {
+			result.Status = StatusError
+			result.ErrorMessage = "invalid Codex event stream"
+		}
 	}
 
 	if runErr != nil {
@@ -125,6 +155,13 @@ func executeOnce(ctx context.Context, opts Options) (Result, string, string, str
 	if parseErr != nil {
 		result.Status = StatusError
 		result.ErrorMessage = firstNonEmpty(result.ErrorMessage, parseErr.Error())
+	}
+	if started {
+		metricsFrom(ctx).observeLaunch(activeOpts, result.Events, runErr == nil && parseErr == nil && ctx.Err() == nil && result.Status == StatusCompleted)
+	}
+	var failure *execFailure
+	if opts.providerWatch && errors.As(runErr, &failure) {
+		return result, stdoutPath, stderrPath, artifactDir, failure
 	}
 	return result, stdoutPath, stderrPath, artifactDir, parseErr
 }
@@ -150,8 +187,17 @@ func runCodexExec(ctx context.Context, opts Options, requestedAPI *APIConfig, sc
 	cmd.Stdin = nullStdin
 	cmd.Stdout = collector.stdoutWriter()
 	cmd.Stderr = collector.stderrWriter()
+	if opts.providerWatch {
+		if err := checkRetryAdmission(ctx); err != nil {
+			return err
+		}
+	}
 	return runCommandWithWatchdog(ctx, cmd, opts.IdleTimeout, collector, afterStart)
 }
+
+type watchdogStop struct{ code string }
+
+func (stop *watchdogStop) Error() string { return stop.code }
 
 func runCommandWithWatchdog(ctx context.Context, cmd *exec.Cmd, idleTimeout time.Duration, collector *outputCollector, afterStart ...func()) error {
 	// A descendant can inherit stdout/stderr after the CLI exits. Bound Go's
@@ -187,6 +233,36 @@ func runCommandWithWatchdog(ctx context.Context, cmd *exec.Cmd, idleTimeout time
 		defer idleTimer.Stop()
 		idleC = idleTimer.C
 	}
+	var providerC <-chan time.Time
+	var providerChanged <-chan struct{}
+	var providerTimer *time.Timer
+	refreshProviderTimer := func() {
+		if collector.provider == nil {
+			return
+		}
+		deadline, _ := collector.provider.deadline(started)
+		if providerTimer != nil {
+			providerTimer.Stop()
+		}
+		providerC = nil
+		if !deadline.IsZero() {
+			if providerTimer == nil {
+				providerTimer = time.NewTimer(time.Until(deadline))
+			} else {
+				providerTimer.Reset(time.Until(deadline))
+			}
+			providerC = providerTimer.C
+		}
+	}
+	if collector.provider != nil {
+		providerChanged = collector.provider.changed
+		refreshProviderTimer()
+		defer func() {
+			if providerTimer != nil {
+				providerTimer.Stop()
+			}
+		}()
+	}
 
 	for {
 		select {
@@ -198,7 +274,9 @@ func runCommandWithWatchdog(ctx context.Context, cmd *exec.Cmd, idleTimeout time
 			})
 		case err := <-waitCh:
 			// Stop descendants before the caller snapshots durable state.
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if cleanupErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); collector.provider != nil && cleanupErr != nil && !errors.Is(cleanupErr, syscall.ESRCH) {
+				return &watchdogStop{code: "codex_cleanup"}
+			}
 			return err
 		case <-ctx.Done():
 			terminateProcessGroup(cmd)
@@ -209,26 +287,46 @@ func runCommandWithWatchdog(ctx context.Context, cmd *exec.Cmd, idleTimeout time
 			if elapsed >= idleTimeout {
 				terminateProcessGroup(cmd)
 				<-waitCh
+				if collector.provider != nil {
+					return &watchdogStop{code: "codex_idle_timeout"}
+				}
 				return fmt.Errorf("codex execution idle timeout after %s without stdout/stderr activity", idleTimeout)
 			}
 			idleTimer.Reset(idleTimeout - elapsed)
+		case <-providerChanged:
+			refreshProviderTimer()
+		case <-providerC:
+			deadline, code := collector.provider.deadline(started)
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				cleanupErr := terminateProcessGroup(cmd)
+				waitErr := <-waitCh
+				if cleanupErr != nil || errors.Is(waitErr, exec.ErrWaitDelay) {
+					return &watchdogStop{code: "codex_cleanup"}
+				}
+				return &watchdogStop{code: code}
+			}
+			refreshProviderTimer()
 		}
 	}
 }
 
-func terminateProcessGroup(cmd *exec.Cmd) {
+func terminateProcessGroup(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return nil
 	}
 	pid := cmd.Process.Pid
 	if pid <= 0 {
-		return
+		return nil
 	}
 	if err := syscall.Kill(-pid, syscall.SIGTERM); err == nil {
 		time.Sleep(100 * time.Millisecond)
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	err := syscall.Kill(-pid, syscall.SIGKILL)
 	_ = cmd.Process.Kill()
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
 }
 
 func writeSchemaTempFile(schema []byte) (string, func(), error) {
