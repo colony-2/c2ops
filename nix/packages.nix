@@ -14,7 +14,10 @@ let
       });
     };
   };
-  aiderPackage = pkgs.aider-chat.override { python3Packages = pythonRuntime.pkgs; };
+  aiderPackage = (pkgs.aider-chat.override { python3Packages = pythonRuntime.pkgs; }).overridePythonAttrs (old: {
+    preCheck = "export PYTHONDONTWRITEBYTECODE=1\n" + (old.preCheck or "");
+    makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ [ "--set PYTHONDONTWRITEBYTECODE 1" ];
+  });
 
   # Reuse nixpkgs derivations, with only the compatibility fixes above/below.
   # withPackages links libraries into an environment; it does not vendor them.

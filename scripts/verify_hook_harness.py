@@ -19,6 +19,20 @@ from pathlib import Path
 import subprocess
 import shlex
 import sys
+from textwrap import dedent
+
+
+def check_path(name):
+    node = name.replace('-', '_').replace('.', '_')
+    if node.startswith('gha'):
+        shard = 'workflows'
+    elif node in ('aider', 'litellm', 'pydantic', 'jev', 'kimi', 'codex', 'nix_process'):
+        shard = 'agents'
+    elif node in ('opentofu', 'go_build', 'opentofu_credentials'):
+        shard = 'release'
+    else:
+        shard = 'contracts'
+    return f'{shard}/{node}'
 
 
 def credential_permission_cases(root, out):
@@ -29,9 +43,9 @@ def credential_permission_cases(root, out):
     startup. These fixture probes do not establish private-clone or Google success.
     """
     hook = (root / '.c2/recipes/hooks/build/verify/native.yaml').read_text()
-    start = hook.index('- id: opentofu_credentials\n')
-    end = hook.index('- id: report\n', start)
-    original = hook[start:end]
+    start = hook.index('      - id: opentofu_credentials\n')
+    end = hook.index('\n      outputs:\n', start)
+    original = dedent(hook[start:end]) + '\n'
     git_grant = 'resolve: [gitvend_base_token]'
     if 'const: false' not in original or git_grant not in original:
         raise RuntimeError('live leaf freshness/repository permission contract changed')
@@ -157,17 +171,20 @@ def matrix_case(root, out, verify):
             mocks.append(mock(path, {'success': True}, repeat=True))
             checks.append(f'calls.filter(call, call.node_path == "{path}").all(call, '
                           f'call.inputs.env.SYSTEM == "{system}" && call.inputs.env.REVISION == "candidate")')
+        for name in verify.ALL_TASKS:
+            mocks.append(mock(check_path(name), {'stdout': 'passed'},
+                              {name + suffix: name for suffix in ('.log', '.json')}, repeat=True))
         for branch, path in tests.items():
-            for name in verify.ALL_TASKS:
-                mocks.append(mock(path + name.replace('-', '_').replace('.', '_'), {'stdout': 'passed'},
-                                  {name + suffix: name for suffix in ('.log', '.json')}, repeat=True))
             mocks.append(mock(path + 'report', {'stdout': status if branch == 'arm' else 'passed'},
                               {name: branch + '-' + name for name in evidence}, repeat=True))
-            checks.append(f'calls.filter(call, call.node_path == "{path}codex").all(call, '
+        for name in ('codex', 'opentofu_credentials'):
+            matches = f'calls.filter(call, call.node_path == "{check_path(name)}")'
+            checks.append(f'size({matches}) == 6 && {matches}.all(call, '
                           'call.inputs.env.VERIFY_CANDIDATE == "candidate" && '
-                          'call.inputs.env.VERIFY_BASE == "base" && call.inputs.env.VERIFY_TARGET == "subdir")')
-            checks.append(f'calls.filter(call, call.node_path == "{path}opentofu_credentials").all(call, '
-                          'call.inputs.env.VERIFY_OPENTOFU_PROFILE.contains("same-settings"))')
+                          'call.inputs.env.VERIFY_BASE == "base" && '
+                          'call.inputs.env.VERIFY_TARGET == "subdir")')
+        checks.append(f'calls.filter(call, call.node_path == "{check_path("opentofu_credentials")}").all(call, '
+                      'call.inputs.env.VERIFY_OPENTOFU_PROFILE.contains("same-settings"))')
         paths = [*packages.values(), *(path + 'report' for path in tests.values())]
         for path in paths:
             matches = f'calls.filter(call, call.node_path == "{path}")'
@@ -248,8 +265,9 @@ def main():
                         'artifacts': {name + '.log': log, name + '.json': json.dumps(evidence)}}
             if (case == 'native' and name == 'manifests') or (case == 'release-pack' and name == 'release-pack') or (case == 'gha' and name in ('tooling', 'gha', 'gha-runtime')) or (case in ('tooling', 'tooling-missing-makefile') and name == 'tooling') or (case == 'opentofu' and name == 'opentofu'):
                 behavior = {'mode': 'passthrough'}
-            mocks.append({'match': {'op': 'command_execution'}, 'behavior': behavior})
-        mocks.append({'match': {'op': 'command_execution'}, 'behavior': {'mode': 'passthrough'}})
+            node_path = check_path(name)
+            mocks.append({'match': {'node_path': node_path}, 'behavior': behavior})
+        mocks.append({'match': {'node_path': 'caller/hook/c2ops-native-verify/report'}, 'behavior': {'mode': 'passthrough'}})
         inputs = {'api_version': 'c2.build-hook/v1', 'request': 'literal $(false); `false`',
                   'target_directory': '$(false); `false`', 'candidate': 'candidate', 'base': 'base', 'documents': {}}
         if case in ('gha', 'tooling', 'tooling-missing-makefile', 'opentofu'):
@@ -331,10 +349,10 @@ print('checked', end='')
                         'source_trust': {'jobdb.secrets.resolve': {
                             'gitvend_base_token': {'mode': 'candidate'}}}}}}}},
             'mocks': {'ops': mocks}, 'assertions': assertions}]}
-        if case == 'opentofu':
+        if case in ('absent', 'opentofu'):
             suite['cases'][0]['runtime']['observe'] = {'scopes': [
-                {'node_path': 'caller/hook/c2ops-native-verify/opentofu',
-                 'outputs': ['stdout'], 'retain_artifacts': ['opentofu.json', 'opentofu.log']}]}
+                {'node_path': 'caller/hook/c2ops-native-verify/report',
+                 'outputs': ['stdout'], 'retain_artifacts': ['verification.json', 'evidence.tar.gz']}]}
             assertions.append({'type': 'cel_true', 'expr':
                 'observation_collection.complete && observations.size() == 1'})
         suite_path = out / (case + '.test.json')

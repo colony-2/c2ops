@@ -99,7 +99,10 @@ in {
         --module ${package}/libexec/main.py --launcher ${package}/bin/pydantic
     ''}
     ${lib.optionalString (name == "aider") ''
-      HOME=$(mktemp -d) PYTHONDONTWRITEBYTECODE=1 timeout 30 ${lib.getExe packages.aider-cli} --version
+      test ! -e "$TMPDIR/aider-pycache"
+      env -u PYTHONDONTWRITEBYTECODE HOME="$(mktemp -d)" PYTHONPYCACHEPREFIX="$TMPDIR/aider-pycache" \
+        timeout 30 ${lib.getExe packages.aider-cli} --version
+      test ! -e "$TMPDIR/aider-pycache"
     ''}
     ${lib.optionalString (builtins.elem name [ "codex" "skill-run" ]) ''
       HOME=$(mktemp -d) timeout 30 ${lib.getExe packages.codex-cli} --version

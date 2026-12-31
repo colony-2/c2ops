@@ -5,15 +5,23 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+NATIVE_HOOK = ROOT / '.c2/recipes/hooks/build/verify/native.yaml'
 spec = importlib.util.spec_from_file_location('release_verify', ROOT / 'scripts/verify.py')
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
+
+
+def native_checks_by_branch(hook):
+    checks = hook.split('\n    branches:\n', 1)[1].split('\n  outputs:\n', 1)[0]
+    return [(branch, re.findall(r'^      - id: (\w+)$', body, re.M))
+            for branch, body in re.findall(r'^    - id: (\w+)\n(.*?)(?=^    - id: |\Z)', checks, re.M | re.S)]
 
 
 class ReleasePackagingTests(unittest.TestCase):
@@ -59,10 +67,11 @@ class ReleasePackagingTests(unittest.TestCase):
 
     def test_verify_task_and_failure_are_aggregated(self):
         self.assertIn('release-pack', verify.TASKS)
-        import re
-        order = re.findall(r'^- id: ([a-z0-9_]+)$', (ROOT / '.c2/recipes/hooks/build/verify/native.yaml').read_text(), re.M)
-        self.assertEqual(['npm.publish' if name == 'npm_publish' else name if name == verify.LIVE_TASK else name.replace('_','-')
-                          for name in order[:-1]], list(verify.ALL_TASKS))
+        hook = NATIVE_HOOK.read_text()
+        self.assertEqual(re.findall(r'^- id: (\w+)$', hook, re.M), ['checks', 'report'])
+        branches = native_checks_by_branch(hook)
+        expected = [name.replace('-', '_').replace('.', '_') for name in verify.ALL_TASKS]
+        self.assertCountEqual([task for _, tasks in branches for task in tasks], expected)
         # Actual command failure must remain visible even when other tasks pass.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -72,7 +81,6 @@ class ReleasePackagingTests(unittest.TestCase):
                 with patch.object(checks, 'go', return_value=False) as run:
                     verify.execute('release-pack', checks, race=False)
                     run.assert_called_once_with('release_pack', ['-race', './...'])
-            self.assertIn('release_pack', (ROOT / '.c2/recipes/hooks/build/verify/native.yaml').read_text())
             # The aggregate checks every configured task, its stdout, evidence
             # and command status. A real failing command drives this fixture.
             import hashlib
@@ -100,14 +108,21 @@ class ReleasePackagingTests(unittest.TestCase):
             self.assertEqual(report['errors'], [])
 
     def test_hook_exports_task_artifacts_and_status(self):
-        hook = (ROOT / '.c2/recipes/hooks/build/verify/native.yaml').read_text()
+        hook = NATIVE_HOOK.read_text()
+        _, report = hook.split('\n- id: report\n', 1)
+        report, outputs = report.split('\noutputs:\n', 1)
+        branch, = [branch for branch, tasks in native_checks_by_branch(hook) if 'release_pack' in tasks]
+        result = f'sequence.checks.outputs.branches.{branch}.outputs.results.release_pack'
+        status = '${{ ' + result + '.outputs.stdout }}'
         self.assertIn('check release-pack', hook)
-        self.assertIn('release.pack archive test (release_pack / release-pack): ${{ sequence.release_pack.outputs.stdout }}.', hook)
-        self.assertIn('Verification: ${{ sequence.report.outputs.stdout }}.', hook)
-        self.assertIn('VERIFY_STATUS_RELEASE_PACK: ${{ sequence.release_pack.outputs.stdout }}', hook)
-        for suffix in ('log','json'):
-            self.assertIn(f"release-pack.{suffix}: ${{{{ sequence.release_pack.artifacts['release-pack.{suffix}'] }}}}", hook)
-            self.assertIn(f"''release-pack.{suffix}'': sequence.release_pack.artifacts[''release-pack.{suffix}'']", hook)
+        self.assertIn(f'VERIFY_STATUS_RELEASE_PACK: {status}', report)
+        self.assertIn('status: ${{ sequence.report.outputs.stdout }}', outputs)
+        self.assertIn('Verification: ${{ sequence.report.outputs.stdout }}.', outputs)
+        self.assertIn(f'release.pack archive test (release_pack / release-pack): {status}.', outputs)
+        for suffix in ('log', 'json'):
+            name = f'release-pack.{suffix}'
+            self.assertIn(f"{name}: ${{{{ {result}.artifacts['{name}'] }}}}", report)
+            self.assertIn(f"''{name}'': {result}.artifacts[''{name}'']", outputs)
 
 
 if __name__ == '__main__':

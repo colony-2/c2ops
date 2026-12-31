@@ -165,11 +165,12 @@ class VerificationTests(unittest.TestCase):
     def test_npm_hook_has_const_task_and_exports_evidence(self):
         root = Path(verify.__file__).resolve().parents[1]
         hook = (root / '.c2/recipes/hooks/build/verify/native.yaml').read_text()
-        task = hook.split('- id: npm_publish\n', 1)[1].split('\n- id:', 1)[0]
+        task = hook.split('- id: npm_publish\n', 1)[1].split('\n      - id:', 1)[0]
         for text in ('const: true', 'op: command_execution', 'check npm.publish'):
             self.assertIn(text, task)
-        for text in ("sequence.npm_publish.artifacts['npm.publish.log']",
-                     "sequence.npm_publish.artifacts['npm.publish.json']",
+        result = 'sequence.checks.outputs.branches.contracts.outputs.results.npm_publish'
+        for text in (f"{result}.artifacts['npm.publish.log']",
+                     f"{result}.artifacts['npm.publish.json']",
                      'VERIFY_STATUS_NPM_PUBLISH'):
             self.assertIn(text, hook)
         for sibling in ('github_release', 'go_build', 'gha', 'gha_runtime'):
@@ -430,9 +431,10 @@ class VerificationTests(unittest.TestCase):
         source = Path(verify.__file__).resolve().parents[1]
         hook = (source / '.c2/recipes/hooks/build/verify/native.yaml').read_text()
         self.assertIn('github-release', verify.TASKS)
-        for text in ('check github-release', "sequence.github_release.artifacts['github-release.json']",
-                     'VERIFY_STATUS_GITHUB_RELEASE: ${{ sequence.github_release.outputs.stdout }}',
-                     "''github-release.log'': sequence.github_release.artifacts[''github-release.log'']"):
+        result = 'sequence.checks.outputs.branches.contracts.outputs.results.github_release'
+        for text in ('check github-release', f"{result}.artifacts['github-release.json']",
+                     'VERIFY_STATUS_GITHUB_RELEASE: ${{ ' + result + '.outputs.stdout }}',
+                     f"''github-release.log'': {result}.artifacts[''github-release.log'']"):
             self.assertIn(text, hook)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -629,7 +631,9 @@ class VerificationTests(unittest.TestCase):
     def test_go_build_suites_are_mandatory_and_aggregated(self):
         source = Path(verify.__file__).resolve().parents[1]
         hook = (source / '.c2/recipes/hooks/build/verify/native.yaml').read_text()
-        for binding in ('check go-build', 'VERIFY_STATUS_GO_BUILD', "sequence.go_build.artifacts['go-build.log']", "sequence.go_build.artifacts['go-build.json']"):
+        result = 'sequence.checks.outputs.branches.release.outputs.results.go_build'
+        for binding in ('check go-build', 'VERIFY_STATUS_GO_BUILD',
+                        f"{result}.artifacts['go-build.log']", f"{result}.artifacts['go-build.json']"):
             self.assertIn(binding, hook)
         for failing in ('none', 'unit', 'real'):
             with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:

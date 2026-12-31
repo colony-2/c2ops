@@ -17,7 +17,10 @@ The hook uses native parallel branches scoped to the verification invocation,
 not a lookup of earlier jobs for the same revision. Resuming an invocation
 retains its completed work. On both arm64 routes the package checks and Go
 suites run in separate branches so their disk-heavy workloads remain separately
-scheduled. Reports cross branch boundaries as stored artifact references.
+scheduled. On each platform, contracts, GHA workflows, coding agents and
+Python ops, and release tooling run as four parallel branches. Checks within
+each branch stay sequential to limit worker fan-out. One report waits for all
+four and validates their stored logs and receipts.
 
 Each named const operation independently declares its pinned tools. It copies
 candidate files (including untracked inputs, excluding `.git`) into a temporary
@@ -52,6 +55,16 @@ The final report validates every result and its log digest before returning
 they cannot produce a passing report. Cancellation terminates the active
 process group. A command has a 15-minute wall timeout and Go test binaries have
 an eight-minute timeout. Package preparation is managed by c2j.
+
+The package hook recursively verifies the realized store after CLI probes.
+A mismatch for an installed `aider-chat-0.86.1` path at this step means its
+contents differ from Nix's recorded NAR hash, not that the source pin changed.
+Python imports and pytest assertion rewriting can write `.pyc` files on a
+writable worker store, including into dependencies already in the store. Both
+Aider's upstream pytest phase and its packaged launcher disable those writes,
+not just the version probe. Keep the recursive check enabled. Repair a
+previously damaged path through Nix from a trusted source rather than changing
+the expected hash or ignoring the failure.
 
 The task mapping follows the archived `.github/workflows/test.yml.disabled`
 workflow and the operation Makefiles.
