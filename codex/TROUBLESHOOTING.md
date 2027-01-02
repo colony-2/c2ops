@@ -33,6 +33,19 @@ To test local Go changes, build and select the local flake; selecting a local
 `op.yaml` still runs the published executable. Recipe `inputs.env` configures
 the Codex child and cannot fix package setup before the op starts.
 
+## Diagnose a resume rejected before launch
+
+If a `codex.exec` resume reports `provider_retry_unsupported`, check
+`codex-error.json` before assuming a provider outage. When it reports
+`stage: setup`, the op rejected the resume because its route could not retain
+failed-task artifacts. The CLI never started, so there are no native logs for
+that attempt.
+
+For subprocess fixtures that leave timed EAGAIN disabled, set a synthetic
+`C2J_CURRENT_JOB_ID` and an absolute temporary `C2J_OBJECT_OUTBOX` in the test
+child environment. This keeps the test independent of the worker shell. For
+real recipes, check the worker configuration rather than setting fixture values.
+
 ## Diagnose a custom API 401
 
 Both ops write an `exec.config` record to the **`codex-progress.jsonl` output

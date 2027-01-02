@@ -12,7 +12,70 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestLiveLocalSkillDirsAdvertiseWholeSkillWinner(t *testing.T) {
+	if os.Getenv("C2OPS_CODEX_COMPAT") != "1" {
+		t.Skip("run with the packaged Codex CLI")
+	}
+	requireCodexCLI(t)
+	writeSkill := func(t *testing.T, dir, name, description string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		manifest := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\nFixture.\n", name, description)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(manifest), 0o600))
+	}
+	for _, scenario := range []string{"staged winner", "explicit cell winner", "legacy omission"} {
+		t.Run(scenario, func(t *testing.T) {
+			api := newMockCodexAPI(t, []mockCodexTurn{{Summary: "done"}})
+			defer api.Close()
+			opts := testExecuteOptions(t)
+			t.Setenv("CODEX_HOME", t.TempDir())
+			t.Setenv("C2J_OBJECT_OUTBOX", t.TempDir())
+			cell := opts.worktreeAgentsSkillsPath()
+			staged := filepath.Join(opts.WorkDirRoot, "resources", "skills")
+			writeSkill(t, filepath.Join(cell, "shared"), "shared", "original cell skill")
+			writeSkill(t, filepath.Join(cell, "shared", "support", "nested"), "nested", "nested cell skill")
+			writeSkill(t, filepath.Join(cell, "shared-other"), "shared-other", "unrelated cell skill")
+			writeSkill(t, filepath.Join(staged, "shared"), "shared", "staged skill")
+
+			var roots []string
+			switch scenario {
+			case "staged winner":
+				roots = []string{staged}
+			case "explicit cell winner":
+				roots = []string{staged, cell}
+			}
+			key := "local-fixture"
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := Run(ctx, ExecOpInput{
+				Prompt: "test", Model: "gpt-5.3-codex", SkillDirs: roots,
+				API:         &APIConfig{BaseURL: api.URL() + "/v1", APIKey: &key},
+				WorkdirPath: opts.WorkDirRoot, WorktreePath: opts.WorktreeRoot,
+			})
+			require.NoError(t, err)
+			api.mu.Lock()
+			defer api.mu.Unlock()
+			require.Len(t, api.requests, 1)
+			request, err := json.Marshal(api.requests[0]["input"])
+			require.NoError(t, err)
+			advertised := string(request)
+			require.Contains(t, advertised, "unrelated cell skill")
+			if scenario == "staged winner" {
+				require.Contains(t, advertised, "staged skill")
+				require.NotContains(t, advertised, "original cell skill")
+				require.NotContains(t, advertised, "nested cell skill")
+			} else {
+				require.Contains(t, advertised, "original cell skill")
+				require.Contains(t, advertised, "nested cell skill")
+				require.NotContains(t, advertised, "staged skill")
+			}
+		})
+	}
+}
 
 func TestLiveExecuteWithConfiguredSkillCreatesMarker(t *testing.T) {
 	requireCodexCLI(t)
@@ -463,7 +526,7 @@ func responseEnvelope(id string, status string, output []any) map[string]any {
 		"top_p":       1.0,
 		"truncation":  "disabled",
 		"usage": map[string]any{
-			"input_tokens":  sequence + 1,
+			"input_tokens": sequence + 1,
 			"input_tokens_details": map[string]any{
 				"cached_tokens": sequence,
 			},

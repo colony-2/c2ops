@@ -402,9 +402,12 @@ func installSkillSourcesIfExists(opts Options) error {
 		return fmt.Errorf("reset codex skills %q: %w", targetDir, err)
 	}
 	for _, sourceDir := range opts.skillSourceDirs() {
-		if err := copyDirContentsIfExists(sourceDir, targetDir); err != nil {
+		if err := copyDirContentsIfExists(sourceDir, targetDir, opts.localSkills); err != nil {
 			return err
 		}
+	}
+	if err := opts.localSkills.install(targetDir); err != nil {
+		return fmt.Errorf("install skill_dirs: %w", err)
 	}
 	return nil
 }
@@ -416,7 +419,7 @@ func ensureCodexHomeExists(codexHomeDir string) error {
 	return nil
 }
 
-func copyDirContentsIfExists(sourceDir string, targetDir string) error {
+func copyDirContentsIfExists(sourceDir, targetDir string, linkedSkills localSkillSources) error {
 	if filepath.Clean(sourceDir) == filepath.Clean(targetDir) {
 		return nil
 	}
@@ -430,10 +433,14 @@ func copyDirContentsIfExists(sourceDir string, targetDir string) error {
 	if !info.IsDir() {
 		return nil
 	}
-	return copyDirContents(sourceDir, targetDir)
+	return copyDirContentsExcept(sourceDir, targetDir, linkedSkills)
 }
 
 func copyDirContents(sourceDir string, targetDir string) error {
+	return copyDirContentsExcept(sourceDir, targetDir, nil)
+}
+
+func copyDirContentsExcept(sourceDir, targetDir string, linkedSkills localSkillSources) error {
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return fmt.Errorf("create target directory %q: %w", targetDir, err)
 	}
@@ -442,6 +449,9 @@ func copyDirContents(sourceDir string, targetDir string) error {
 		return fmt.Errorf("read directory %q: %w", sourceDir, err)
 	}
 	for _, entry := range entries {
+		if _, linked := linkedSkills[entry.Name()]; linked {
+			continue
+		}
 		sourcePath := filepath.Join(sourceDir, entry.Name())
 		targetPath := filepath.Join(targetDir, entry.Name())
 		if entry.Type()&os.ModeSymlink != 0 {

@@ -29,6 +29,14 @@ func buildCommand(opts Options, schemaContainerPath string) []string {
 		"--dangerously-bypass-approvals-and-sandbox",
 		"--skip-git-repo-check",
 	)
+	if paths := opts.localSkills.shadowedWorktreeSkills(opts.worktreeAgentsSkillsPath()); len(paths) > 0 {
+		disabled := make([]string, 0, len(paths))
+		for _, path := range paths {
+			encoded, _ := json.Marshal(path)
+			disabled = append(disabled, "{path="+string(encoded)+",enabled=false}")
+		}
+		cmd = append(cmd, "-c", "skills.config=["+strings.Join(disabled, ",")+"]")
+	}
 	// A resumed rollout already contains its developer message. Ignore the
 	// input on continuations, including internal response/artifact repairs.
 	if strings.TrimSpace(opts.SessionID) == "" && strings.TrimSpace(opts.Instructions) != "" {

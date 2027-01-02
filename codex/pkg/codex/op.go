@@ -31,6 +31,7 @@ type ExecOpInput struct {
 	API                *APIConfig         `json:"api,omitempty"`
 	Env                map[string]string  `json:"env,omitempty"`
 	Skills             []string           `json:"skills,omitempty"`
+	SkillDirs          []string           `json:"skill_dirs,omitempty"`
 	ReturnOn           []string           `json:"return_on,omitempty"`
 	StatusContract     StatusContractRef  `json:"status_contract,omitempty"`
 	IdleTimeout        string             `json:"idle_timeout,omitempty"`
@@ -42,6 +43,7 @@ type ExecOpInput struct {
 	execution    *sessionExecution
 	promptPrefix string
 	repairKind   string
+	localSkills  localSkillSources
 }
 
 // ExecOpOutput exposes native Codex data alongside host-managed session metadata.
@@ -148,6 +150,12 @@ func Run(actx context.Context, input ExecOpInput) (result ExecOpOutput, retErr e
 		}
 	}
 	if err := resolveArtifactTextInputs(&input, paths.Workdir); err != nil {
+		failure := failureAt("codex_input", "setup")
+		failure.Message = err.Error()
+		return ExecOpOutput{}, withCause(failure, err)
+	}
+	input.localSkills, err = resolveLocalSkillSources(paths.Workdir, input.SkillDirs)
+	if err != nil {
 		failure := failureAt("codex_input", "setup")
 		failure.Message = err.Error()
 		return ExecOpOutput{}, withCause(failure, err)
@@ -372,6 +380,7 @@ func runCodexActivityPrepared(
 		ArtifactInbox:       paths.Inbox,
 		ArtifactOutbox:      paths.Outbox,
 		ConfiguredSkillDirs: configuredSkillDirs,
+		localSkills:         input.localSkills,
 		providerWatch:       providerWatch,
 		retrySchemaMode:     input.execution.retryMarker.SchemaMode,
 		retryRepairs:        input.execution.retryMarker.Repairs,

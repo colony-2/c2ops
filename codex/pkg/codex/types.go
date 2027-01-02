@@ -73,6 +73,7 @@ type Options struct {
 	CodexHome           string
 	HostCodexHome       string
 	ConfiguredSkillDirs []string
+	localSkills         localSkillSources
 
 	StructuredSchema  []byte
 	MaxRepairAttempts *int

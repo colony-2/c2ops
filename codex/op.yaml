@@ -64,6 +64,11 @@ input_schema:
       type: array
       items:
         type: string
+    skill_dirs:
+      type: array
+      description: Local skill roots below the operation workdir (absolute or workdir-relative). Re-read on every invocation, including resume.
+      items:
+        type: string
     return_on:
       type: array
       items:

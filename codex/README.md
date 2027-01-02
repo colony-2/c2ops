@@ -56,15 +56,61 @@ op: nix:github:colony-2/c2ops/published#codex
 - `model`
 - `api` (optional external Responses API: `base_url`, `api_key`; legacy `api_key_env`)
 - `env`
-- `skills`
+- `skills`, `skill_dirs` (optional skill sources)
 - `output.schema` and `output.max_repair_attempts` (optional)
 - `idle_timeout`
 - `workdir_path`, `worktree_path`
 - `artifact_inbox_path`, `artifact_outbox_path`
 
-`skills` accepts git skill source refs. The op fetches those skills and installs them into the Codex home for the invocation, so Codex can discover them and decide when to use them.
-
 `idle_timeout` is an optional Go duration string; omitted or `"0"` disables the byte-idle watchdog. When explicitly set, no stdout/stderr activity for that duration terminates the Codex process group. Separately, `codex.exec` stops Codex after two minutes of reconnecting without meaningful progress or five minutes without startup progress. Normal tool execution is not a startup stall. There is no default run-duration limit, and caller cancellation and recipe deadlines still apply. `skill.run` keeps its existing timeout and retry behavior.
+
+### Skill sources
+
+The `codex` op discovers skills from the cell's `.agents/skills`, optional Git
+skill refs in `skills`, and optional local roots in `skill_dirs`. Each root
+contains skill subdirectories, for example `review/SKILL.md` and any supporting
+files. With a c2j version that supports named recipe resources:
+
+```yaml
+resources:
+  runtime: git+https://github.com/colony-2/recipes.git//runtime@main
+sequence:
+  - id: review
+    op: nix:github:colony-2/c2ops/published#codex
+    inputs:
+      prompt: >-
+        Review the changes. Look for guidance in
+        {{ context.environment.op.workdir }}/resources/runtime and use relevant skills.
+      skill_dirs:
+        - '{{ context.environment.op.workdir }}/resources/runtime/skills'
+```
+
+The resource URL is illustrative. Recipes must publish the resource and wire its
+own workflow; c2j stages it and Codex does not fetch it again. Use `published`
+once the c2ops release containing `skill_dirs` is promoted, or pin that published
+commit as `nix:github:colony-2/c2ops/<verified-commit-sha>#codex`.
+
+Relative entries are resolved from the operation workdir, not from the cell
+checkout. Absolute entries must also be below that workdir. Each explicitly
+listed root must exist and be a directory. Blank paths, `..` components, and
+paths that resolve outside the workdir are errors. Whitespace in a nonblank
+path is preserved. A root symlink may resolve to another directory below the
+workdir. The op selects immediate skill subdirectories with a regular
+`SKILL.md`. Those directories cannot contain symlinks or special files: linking
+the whole directory would expose those entries instead of skipping them.
+
+The op links the selected skills into its private Codex home without copying
+their contents or modifying the checkout or staged roots. The links point at
+the staged files, so the source permissions apply; the links are not read-only
+copies. Duplicate resolved roots are only used at their first occurrence.
+Among those roots, the last one with a given skill directory name wins. Its
+whole directory replaces that name from earlier local roots or cell/Git
+sources, including nested manifests in a replaced cell directory. Unrelated
+skills remain available. Explicitly listing the cell's
+`.agents/skills` can select those skills over Git sources. Omitting `skill_dirs`
+leaves the existing cell/Git copy and merge behavior unchanged. Skills are not
+saved in the session checkpoint; supply the current invocation's roots again
+on resume.
 
 ### Provider failures and retries
 
@@ -256,7 +302,7 @@ remain part of the extension protocol.
 | `exit_code` | Last CLI process exit code; -1 for a signal or failure without an exit code, null if no process result is available. |
 | `status`, `errorMessage` | Execution/validation result derived by the op, independent of the answer's contents. |
 | `session`, `sessionId` | Durable checkpoint and diagnostic thread ID. Resume with `session`. |
-| `skills_installed` | Installed skill names. |
+| `skills_installed` | Resolved Git skill refs from `skills`; does not list local roots or cell skills. |
 | `workflow` | Optional status-artifact interpretation, present only with explicit `status_contract.path`. |
 | `output_schema_valid`, `output_schema_errors` | Local validation result when a response schema is supplied. |
 | `output_repair_attempts`, `schema_mode` | Correction count and `native` or `prompt` enforcement mode. |
